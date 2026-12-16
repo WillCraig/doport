@@ -102,7 +102,7 @@ Unchecked items are the visible roadmap.
 - [x] `poisson` (`offset()`, `exposure()`)
 - [x] `areg` (absorb), `reghdfe` (absorb; multi-way FE via pyfixest with the `fe` extra, otherwise a dummy-variable fallback — `dof()`/`savefe` not supported)
 - [x] `xtreg, fe` (partial: fixed effects only, via LSDV; no `re`/`fd`)
-- [x] Standard errors: `robust`, `hc1`/`hc2`/`hc3`, and `cluster()` (single cluster variable) with Stata's small-sample corrections
+- [x] Standard errors: `robust`, `hc1`/`hc2`/`hc3`, and `cluster()` (one variable; two variables via Cameron-Gelbach-Miller with Stata's small-sample corrections, linear models only — with two-way clustering, fixed-effects models use the dummy-variable fallback, so >1,000 absorbed levels raise a clear error instead)
 - [x] Weights: `aweight`, `fweight` — `pweight` is treated as an analytic weight, so its standard errors are approximate
 - [x] `test`, `testparm` (linear hypotheses)
 - [x] `ivregress 2sls` / `liml` — endogenous/instrument parentheses, `i.` instruments, `vce(robust)`/`vce(cluster var)`, `small`; `gmm`/`cue` estimators not supported
@@ -183,7 +183,7 @@ downloads the packages to a scratch directory and scores doport's output):
   Stata and notes it inline.
 - `decode` depends on `label define`/`label values` appearing in the do-file; labels stored
   inside `.dta` files are not carried over.
-- Only single-variable clustering; `vce(cluster a b)` multi-way clustering is not supported.
+- Two-way clustering is supported for linear models only (not logit/nbreg/etc.), and with fixed effects it bypasses pyfixest (dummy-variable fallback with a >1,000-level guard).
 - Fixed effects: `reghdfe` uses pyfixest when the `fe` extra is installed, else a
   dummy-variable fallback that is fine for a few dozen categories but slow/memory-heavy beyond
   that.
