@@ -2424,6 +2424,178 @@ def _fit_xtreg_re(yvar, specs, panel_var, level=95, add_const=True, sample_mask=
     return res
 
 
+def _fit_xtlogit_fe(yvar, specs, panel_var, level=95, or_display=False, sample_mask=None):
+    """xtlogit, fe: Chamberlain conditional logit (as in clogit).
+
+    The likelihood conditions on each group's outcome count, so groups
+    with all-equal outcomes (all 0 or all 1) contribute nothing and are
+    omitted, and the constant is absorbed. Columns with no within-group
+    variation (e.g. time-invariant regressors) or collinear within
+    groups are dropped. VCE is the inverse observed information of the
+    conditional log-likelihood; conventional VCE only.
+    """
+    d = _df()
+    specs = list(specs)
+    needed = [yvar] + _spec_vars(specs) + [panel_var]
+    mask = pd.Series(True, index=d.index)
+    for c in needed:
+        mask &= d[c].notna()
+    if sample_mask is not None:
+        sm_arr = np.asarray(sample_mask, dtype=bool)
+        if len(sm_arr) == len(d):
+            mask &= pd.Series(sm_arr, index=d.index)
+    sub = d.loc[mask].copy()
+    levels_store: dict = {}
+    X, names, levels_store = _expand_terms(sub, specs, levels_store)
+    seen = set()
+    uniq_idx = []
+    for j, nm in enumerate(names):
+        if nm not in seen:
+            seen.add(nm)
+            uniq_idx.append(j)
+    Xv = X.to_numpy(dtype=float)[:, uniq_idx] if X.shape[1] else X.to_numpy(dtype=float)
+    slope_names = [names[j] for j in uniq_idx]
+    y = pd.to_numeric(sub[yvar], errors="coerce").to_numpy(dtype=float)
+    if len(y) and not np.all(np.isin(y, (0.0, 1.0))):
+        raise ValueError("xtlogit, fe requires a binary (0/1) dependent variable")
+    codes, uniques = pd.factorize(sub[panel_var], sort=False)
+    codes = np.asarray(codes)
+    n_groups = int(len(uniques))
+    Ti = np.bincount(codes, minlength=n_groups).astype(float)
+    ysum = np.zeros(n_groups)
+    np.add.at(ysum, codes, y)
+    used_g = (ysum > 0) & (ysum < Ti)
+    used_rows = used_g[codes]
+    if Xv.shape[1]:
+        gsum = np.zeros((n_groups, Xv.shape[1]))
+        np.add.at(gsum, codes, Xv)
+        gmean = gsum / np.maximum(Ti, 1.0)[:, None]
+        Xd = Xv - gmean[codes]
+        keep = _rank_keep(Xd[used_rows]) if used_rows.any() else []
+    else:
+        keep = []
+    kept_names = [slope_names[j] for j in keep]
+    dropped = [nm for nm in slope_names if nm not in kept_names]
+    K = len(keep)
+    Xk = Xv[:, keep] if K else np.zeros((len(sub), 0))
+    order = np.argsort(codes, kind="stable")
+    sorted_codes = codes[order]
+    bounds = np.flatnonzero(np.r_[True, sorted_codes[1:] != sorted_codes[:-1], True])
+    groups = []
+    dcache = {}
+    for gi in range(len(bounds) - 1):
+        if not used_g[gi]:
+            continue
+        rows = order[bounds[gi]:bounds[gi + 1]]
+        Tg = len(rows)
+        mg = int(round(float(ysum[gi])))
+        key = (Tg, mg)
+        Dm = dcache.get(key)
+        if Dm is None:
+            combos = list(itertools.combinations(range(Tg), mg))
+            Dm = np.zeros((len(combos), Tg))
+            for r, comb in enumerate(combos):
+                Dm[r, list(comb)] = 1.0
+            dcache[key] = Dm
+        Xg = Xk[rows]
+        groups.append((Dm @ Xg, Xg.T @ y[rows]))
+
+    def _ll_grad_hess(beta, want_hess=True):
+        ll = 0.0
+        grad = np.zeros(K)
+        hess = np.zeros((K, K))
+        for S, Xty in groups:
+            eta = S @ beta if K else np.zeros(S.shape[0])
+            mx = float(eta.max()) if len(eta) else 0.0
+            w0 = np.exp(eta - mx)
+            z = float(w0.sum())
+            ll -= mx + float(np.log(z))
+            if K:
+                ll += float(beta @ Xty)
+                w = w0 / z
+                mean = S.T @ w
+                grad += Xty - mean
+                if want_hess:
+                    hess -= (S * w[:, None]).T @ S - np.outer(mean, mean)
+        return ll, grad, hess
+
+    beta = np.zeros(K)
+    ll0 = _ll_grad_hess(beta, want_hess=False)[0]
+    ll_cur = ll0
+    for _it in range(100):
+        if K == 0:
+            break
+        ll_cur, grad, hess = _ll_grad_hess(beta)
+        if float(np.max(np.abs(grad))) < 1e-10:
+            break
+        neg_h = -hess
+        try:
+            step_dir = np.linalg.solve(neg_h, grad)
+        except np.linalg.LinAlgError:
+            step_dir = np.linalg.pinv(neg_h) @ grad
+        step = 1.0
+        accepted = False
+        for _halve in range(40):
+            cand = beta + step * step_dir
+            ll_cand = _ll_grad_hess(cand, want_hess=False)[0]
+            if ll_cand >= ll_cur - 1e-12:
+                accepted = True
+                break
+            step *= 0.5
+        if not accepted:
+            break
+        beta = cand
+        ll_cur = ll_cand
+        if float(np.max(np.abs(step * step_dir))) < 1e-12:
+            break
+    ll_f, _grad_f, hess_f = _ll_grad_hess(beta)
+    if K:
+        neg_h = -hess_f
+        try:
+            Vk = np.linalg.inv(neg_h)
+        except np.linalg.LinAlgError:
+            Vk = np.linalg.pinv(neg_h)
+        bse_k = np.sqrt(np.maximum(np.diag(Vk), 0.0))
+        z_k = beta / np.where(bse_k > 0, bse_k, np.nan)
+        p_k = 2 * _stats.norm.sf(np.abs(z_k))
+        llr = 2.0 * (ll_f - ll0)
+        llr_df = float(K)
+        llr_p = float(_stats.chi2.sf(llr, llr_df)) if K else np.nan
+    else:
+        Vk = np.zeros((0, 0))
+        bse_k = np.zeros(0)
+        z_k = np.zeros(0)
+        p_k = np.zeros(0)
+        llr, llr_df, llr_p = 0.0, 0.0, np.nan
+    params = pd.Series({nm: float(beta[j]) for j, nm in enumerate(kept_names)})
+    bse = pd.Series({nm: float(bse_k[j]) for j, nm in enumerate(kept_names)})
+    tvals = pd.Series({nm: float(z_k[j]) for j, nm in enumerate(kept_names)})
+    pvals = pd.Series({nm: float(p_k[j]) for j, nm in enumerate(kept_names)})
+    cov = pd.DataFrame(Vk, index=kept_names, columns=kept_names) if K else pd.DataFrame()
+    nobs_used = int(used_rows.sum())
+    res = {
+        "params": params, "bse": bse, "pvalues": pvals, "tvalues": tvals,
+        "cov": cov, "nobs": nobs_used, "df_resid": float(max(nobs_used - K, 0)),
+        "r2": None, "r2_within": None, "r2_between": None, "r2_overall": None,
+        "family": "xtlogit", "cmd_name": "xtlogit, fe",
+        "yvar": yvar, "specs": specs, "levels": levels_store,
+        "fe_vars": [panel_var], "add_const": False, "dropped": dropped,
+        "sample": sub, "sample_index": list(sub.index),
+        "fitted_sample": None, "cluster_var": None,
+        "vce": "unadjusted", "level": level, "panel_var": panel_var,
+        "or": bool(or_display),
+        "llf": float(ll_f), "ll0": float(ll0),
+        "llr": float(llr), "llr_df": llr_df, "llr_pvalue": llr_p,
+        "wald": None, "f_stat": None,
+        "n_groups": int(used_g.sum()), "n_groups_total": n_groups,
+        "scalars": {"ll": float(ll_f), "ll_0": float(ll0), "chi2": float(llr), "df_m": float(K)},
+    }
+    globals()["_last"] = res
+    globals()["_estimates"]["__last__"] = res
+    globals()["_e"] = _e_from(res)
+    return res
+
+
 def _glm_link_obj(link_name, power=1.0):
     if link_name == "probit":
         return sm.families.links.Probit()

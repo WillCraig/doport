@@ -3004,7 +3004,9 @@ class Translator:
             allowed |= {"absorb", "compact", "keepsingletons", "tol", "dof", "residuals", "savefe", "fe", "noconstant"}
         elif fe_mode == "xtfe":
             allowed |= {"fe", "re", "i", "t", "rhos", "theta"}
-        if family in ("logit", "probit", "poisson", "nbreg"):
+        elif fe_mode == "xtlogit":
+            allowed |= {"fe", "re", "pa", "i", "t"}
+        if family in ("logit", "probit", "poisson", "nbreg", "xtlogit"):
             allowed |= ml_ignore
         if family in ("logit", "probit", "poisson", "nbreg"):
             allowed |= {"offset", "exposure"}
@@ -3037,8 +3039,8 @@ class Translator:
                 vce = "cluster"
             else:
                 raise Unsupported(f"vce({varg[0]}) is not supported")
-        if "or" in options and family != "logit":
-            raise Unsupported("or is only supported after logit/logistic")
+        if "or" in options and family not in ("logit", "xtlogit"):
+            raise Unsupported("or is only supported after logit/logistic/xtlogit")
         if "irr" in options and family not in ("nbreg", "poisson"):
             raise Unsupported("irr is only supported after poisson/nbreg")
         or_flag = bool(or_display) or "or" in options
@@ -3083,6 +3085,21 @@ class Translator:
                 fe_vars = [panel_var]
             else:
                 xtre = True
+        elif fe_mode == "xtlogit":
+            if "re" in options or "pa" in options:
+                raise Unsupported("xtlogit, re and pa are not supported (only fe)")
+            if "fe" not in options:
+                raise Unsupported("xtlogit without the fe option (random-effects default) is not supported")
+            if "i" in options:
+                iv = self._var_tokens(str(options["i"]))
+                if len(iv) != 1:
+                    raise Unsupported("xtlogit i() needs one variable")
+                panel_var = self._require_plain_var(iv[0])
+            elif self.panel_var:
+                panel_var = self.panel_var
+            else:
+                raise Unsupported("xtlogit needs xtset or i(panelvar)")
+            fe_vars = [panel_var]
         if "offset" in options:
             if family not in ("logit", "probit", "poisson", "nbreg"):
                 raise Unsupported("offset() only supported for logit/probit/poisson/nbreg")
@@ -3142,6 +3159,18 @@ class Translator:
                 re_kwargs.append(f"sample_mask=({mask})")
             re_call = f"_fit_xtreg_re({depvar!r}, {specs!r}, {panel_var!r}, " + ", ".join(re_kwargs) + ")"
             return wnotes + [f"_last = {re_call}", "_print_est(_last)"]
+        if family == "xtlogit":
+            if wpy:
+                raise Unsupported("weighted xtlogit, fe is not supported")
+            if vce != "unadjusted":
+                raise Unsupported("xtlogit, fe with vce() options is not supported (conventional only)")
+            fe_kwargs = [f"level={level!r}"]
+            if or_flag:
+                fe_kwargs.append("or_display=True")
+            if mask:
+                fe_kwargs.append(f"sample_mask=({mask})")
+            fe_call = f"_fit_xtlogit_fe({depvar!r}, {specs!r}, {panel_var!r}, " + ", ".join(fe_kwargs) + ")"
+            return wnotes + [f"_last = {fe_call}", "_print_est(_last)"]
         call = f"_fit_model({depvar!r}, {specs!r}, family={family!r}, " + ", ".join(kwargs) + ")"
         return wnotes + [f"_last = {call}", "_print_est(_last)"]
 
@@ -3441,6 +3470,9 @@ class Translator:
     def cmd_xtreg(self, text, toks, stmt):
         return self._estimation(text, toks, stmt, "ols", fe_mode="xtfe")
 
+    def cmd_xtlogit(self, text, toks, stmt):
+        return self._estimation(text, toks, stmt, "xtlogit", fe_mode="xtlogit")
+
     def cmd_xtset(self, text, toks, stmt):
         body, options = self._body_and_options(text, toks)
         if options:
@@ -3522,6 +3554,8 @@ class Translator:
             if "__S" in outcome or not re.fullmatch(r"-?\d+", outcome):
                 raise Unsupported("predict outcome() must be a literal category number")
             kind = "pr"
+        if self._last_family == "xtlogit" and kind in ("pr", "mu", "residuals"):
+            raise Unsupported("predict, pr/mu/residuals after xtlogit, fe is not supported (only xb/default)")
         mask = self._mask_code(qual)
         oc_arg = f", outcome={outcome}" if outcome else ""
         code = f"_predict(_last, kind={kind!r}{oc_arg})"
@@ -3569,6 +3603,8 @@ class Translator:
     def cmd_margins(self, text, toks, stmt):
         if self._last_family == "mlogit":
             raise Unsupported("margins after mlogit is not supported")
+        if self._last_family == "xtlogit":
+            raise Unsupported("margins after xtlogit, fe is not supported")
         body, options = self._body_and_options(text, toks)
         self._check_options(options, {"dydx", "at", "post", "predict", "over", "subpop", "vce", "nose", "mcompare", "atmeans"})
         if "post" in options or "predict" in options:
