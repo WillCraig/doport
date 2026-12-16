@@ -1,0 +1,32 @@
+# Stata 18 [R] margins manual, Example 9 (margex.dta, N=3000): subgroup
+# predictive margins `margins, over(sex) at(sex=(0 1))`. The manual prints
+# the output of the `post` run; estimates are identical without `post`
+# (post only stores results; doport does not support it). z and p are
+# printed rounded (2dp/3dp) and excluded; margin/SE/CI checked strict.
+name: stata_manual_margins_over
+source: "Stata 18 [R] margins manual, Example 9: https://www.stata.com/manuals18/rmargins.pdf (dataset https://www.stata-press.com/data/r18/margex.dta)"
+data:
+  url: "https://www.stata-press.com/data/r18/margex.dta"
+  filename: margex.dta
+stata: |
+  use "margex.dta", clear
+  logistic outcome i.sex i.group sex#group age
+  margins, over(sex) at(sex=(0 1))
+status: active
+expected:
+  - {label: "at1 over Male margin", value: 0.0794393}
+  - {label: "at1 over Male se", value: 0.0062147}
+  - {label: "at1 over Male ci lo", value: 0.0672586}
+  - {label: "at1 over Male ci hi", value: 0.0916199}
+  - {label: "at1 over Female margin", value: 0.2404749}
+  - {label: "at1 over Female se", value: 0.0199709}
+  - {label: "at1 over Female ci lo", value: 0.2013326}
+  - {label: "at1 over Female ci hi", value: 0.2796171}
+  - {label: "at2 over Male margin", value: 0.1335584}
+  - {label: "at2 over Male se", value: 0.0127351}
+  - {label: "at2 over Male ci lo", value: 0.1085981}
+  - {label: "at2 over Male ci hi", value: 0.1585187}
+  - {label: "at2 over Female margin", value: 0.2596538}
+  - {label: "at2 over Female se", value: 0.0104756}
+  - {label: "at2 over Female ci lo", value: 0.2391219}
+  - {label: "at2 over Female ci hi", value: 0.2801857}

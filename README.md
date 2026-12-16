@@ -97,9 +97,9 @@ Unchecked items are the visible roadmap.
 ### Estimation
 
 - [x] `reg` / `regress` — `i.`/`c.` factor notation, `##` and `#` interactions, collinear variables dropped Stata-style, `nocons`, `level()`
-- [x] `logit`, `probit` (including `offset()`)
+- [x] `logit`/`logistic` (`or` odds-ratio display), `probit` (including `offset()`)
 - [x] `ologit`
-- [x] `poisson` (`offset()`, `exposure()`)
+- [x] `poisson` (`offset()`, `exposure()`, `irr` display)
 - [x] `areg` (absorb), `reghdfe` (absorb; multi-way FE via pyfixest with the `fe` extra, otherwise a dummy-variable fallback — `dof()`/`savefe` not supported)
 - [x] `xtreg, fe` (partial: fixed effects only, via LSDV; no `re`/`fd`)
 - [x] Standard errors: `robust`, `hc1`/`hc2`/`hc3`, and `cluster()` (one variable; two variables via Cameron-Gelbach-Miller with Stata's small-sample corrections, linear models only — with two-way clustering, fixed-effects models use the dummy-variable fallback, so >1,000 absorbed levels raise a clear error instead)
@@ -116,10 +116,10 @@ Unchecked items are the visible roadmap.
 ### Postestimation
 
 - [x] `predict` (`xb`, `pr`, `mu`/`predict`, `residuals`; `outcome(n)` for `ologit`)
-- [x] `margins` (partial: `dydx(var)` for one variable, categorical margins `margins i.var` / `margins c.var`, plain `margins`, and `at(singlevar=(...))`) — `over()`, `subpop()`, multi-variable `at()`, `post` not supported
+- [x] `margins` (partial: `dydx(var)` for one variable, categorical margins `margins i.var` / `margins c.var`, interaction cells `margins a#b`/`a##b`, multiple varlist terms, plain `margins`, `at(...)` single- and multi-variable, `over()` single variable) — `subpop()`, `post`, `predict()`, `atmeans` not supported
 - [x] `estimates store` / `restore` / `drop` / `clear`, `eststo` (named, unnamed, `eststo clear`)
 - [x] `lincom` (linear combinations of coefficients — bare names, `_b[]`/`coef[]`, factor levels; `or`/`irr` display transforms, `level()`, `df()`; nonlinear expressions unsupported), `nlcom`, `suest`, `estat` pending
-- [ ] `margins` with `over()`/`subpop()`/multi-variable `at()`; postestimation after fixed-effects models
+- [ ] `margins` with `subpop()`; postestimation after fixed-effects models
 
 ### Output
 
