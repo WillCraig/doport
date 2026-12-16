@@ -71,7 +71,7 @@ ALIASES = {
     "eret": "ereturn",
 }
 
-PREFIXES = ("bysort", "by", "quietly", "noisily", "capture", "capt", "cap", "surely", "qui")
+PREFIXES = ("bysort", "by", "quietly", "noisily", "capture", "capt", "cap", "surely", "qui", "svy")
 BY_COMMANDS = {
     "generate",
     "replace",
@@ -130,6 +130,7 @@ class Translator:
         self._known_columns: list[str] | None = None
         self.programs: dict[str, dict] = {}
         self._program_depth = 0
+        self._svy_active = 0
         self._known_labels: dict[str, str] = {}
         self._last_family: str | None = None
 
@@ -369,7 +370,7 @@ class Translator:
         prefixes = []
         rest = text.strip()
         while True:
-            m = re.match(r"(bysort|by|quietly|noisily|capture|capt|cap|surely|qui)\b([^:]*):", rest)
+            m = re.match(r"(bysort|by|quietly|noisily|capture|capt|cap|surely|qui|svy)\b([^:]*):", rest)
             if m:
                 kind = m.group(1)
                 kind = {"cap": "capture", "capt": "capture", "qui": "quietly"}.get(kind, kind)
@@ -397,6 +398,18 @@ class Translator:
         kind, args = prefixes[idx]
         if kind in ("noisily", "surely"):
             return self._with_prefixes(prefixes, rest, stmt, idx + 1)
+        if kind == "svy":
+            if args.strip():
+                raise Unsupported("svy: options (subpop() and others) are not supported in v1")
+            cmd_word = rest.split()[0].lower() if rest.split() else ""
+            cmd_word = ALIASES.get(cmd_word, cmd_word)
+            if cmd_word not in ("reg", "regress", "logit", "logistic", "probit", "poisson"):
+                raise Unsupported(f"svy: prefix is not supported for '{cmd_word}' in v1")
+            self._svy_active = getattr(self, "_svy_active", 0) + 1
+            try:
+                return self._with_prefixes(prefixes, rest, stmt, idx + 1)
+            finally:
+                self._svy_active -= 1
         if kind == "quietly":
             inner = self._with_prefixes(prefixes, rest, stmt, idx + 1)
             return ["with contextlib.redirect_stdout(io.StringIO()):"] + self._indent(inner)
@@ -3084,6 +3097,16 @@ class Translator:
         self._last_family = family
         if len(cluster_vars) == 2 and family != "ols":
             raise Unsupported("multi-way clustering is only supported for linear models in v1")
+        _svy_on = getattr(self, "_svy_active", 0) > 0
+        if _svy_on:
+            if family not in ("ols", "logit", "probit", "poisson"):
+                raise Unsupported(f"svy: prefix is not supported for family {family} in v1")
+            if fe_vars or xtre:
+                raise Unsupported("svy: prefix with fixed/random effects is not supported in v1")
+            if wpy:
+                raise Unsupported("svy: commands take weights from svyset, not from the command")
+            if vce != "unadjusted" or cluster_vars:
+                raise Unsupported("svy: commands do not take vce()/cluster() options")
         kwargs = []
         if fe_vars:
             kwargs.append(f"fe_vars={fe_vars!r}")
@@ -3105,6 +3128,8 @@ class Translator:
             kwargs.append("or_display=True")
         if mask:
             kwargs.append(f"sample_mask=({mask})")
+        if _svy_on:
+            kwargs.append("svy=True")
         if xtre:
             if wpy:
                 raise Unsupported("weighted xtreg, re is not supported")
@@ -3429,6 +3454,52 @@ class Translator:
         if self.time_var:
             lines.append(f"_time_var = {self.time_var!r}")
         return lines
+
+    def cmd_svyset(self, text, toks, stmt):
+        body, options = self._body_and_options(text, toks)
+        if "clear" in options:
+            if str(body).strip():
+                raise Unsupported("svyset, clear takes no other specifications")
+            return ["_svyset(clear=True)"]
+        self._check_options(options, {"strata", "fpc", "singleunit"})
+        qual = self._split_qualifiers(body)
+        if "||" in body:
+            raise Unsupported("multi-stage svyset (||) is not supported in v1")
+        main = qual["main"].strip()
+        weight_name = None
+        if qual["weight"]:
+            m = re.match(r"^\s*(pweight|pw|iweight|iw)\s*=\s*(\S+)\s*$", qual["weight"])
+            if not m or not VAR_RE.match(m.group(2)):
+                raise Unsupported("svyset needs a plain pweight variable")
+            weight_name = m.group(2)
+        psu_name = None
+        if main:
+            parts = self._var_tokens(main)
+            if len(parts) != 1:
+                raise Unsupported("svyset needs at most one PSU variable in v1")
+            psu_name = self._require_plain_var(parts[0])
+            if psu_name == "_n":
+                psu_name = None  # observations are the PSUs
+        def _opt_var(key):
+            if key not in options:
+                return None
+            v = str(options[key]).strip()
+            if not VAR_RE.match(v):
+                raise Unsupported(f"svyset {key}() needs a plain variable name")
+            return v
+
+        if not main and not weight_name and not options:
+            return ["_svyset(show=True)"]
+        singleunit = "missing"
+        if "singleunit" in options:
+            singleunit = str(options["singleunit"]).strip().lower()
+            if singleunit not in ("missing", "certainty"):
+                raise Unsupported(f"svyset singleunit({singleunit}) is not supported in v1")
+        return [
+            f"_svyset(psu={psu_name!r}, weight={weight_name!r}, "
+            f"strata={_opt_var('strata')!r}, fpc={_opt_var('fpc')!r}, "
+            f"singleunit={singleunit!r})"
+        ]
 
     def cmd_predict(self, text, toks, stmt):
         if self._last_family == "mlogit":
