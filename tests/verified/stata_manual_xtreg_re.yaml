@@ -1,0 +1,42 @@
+# Stata 18 [XT] xtreg manual, Example 4: random-effects model on nlswork
+# (28,091 obs, 4,697 groups). Default estimator: Swamy-Arora sigma_uT with
+# harmonic-mean adjustment; VCE from transformed-regression RSS/(N-K).
+# z and p are printed rounded (2dp/3dp) in the manual and are excluded;
+# coefficients, SEs, sigma_u/sigma_e/rho, and Wald chi2 checked strict.
+name: stata_manual_xtreg_re
+source: "Stata 18 [XT] xtreg manual, Example 4 (p.21): https://www.stata.com/manuals18/xtxtreg.pdf (data: https://www.stata-press.com/data/r18/nlswork.dta)"
+data:
+  url: "https://www.stata-press.com/data/r18/nlswork.dta"
+  filename: nlswork.dta
+stata: |
+  use "nlswork.dta", clear
+  xtset idcode year
+  xtreg ln_wage grade age c.age#c.age ttl_exp c.ttl_exp#c.ttl_exp tenure c.tenure#c.tenure 2.race not_smsa south, re
+status: active
+expected:
+  - {label: "grade coef", value: 0.0646499}
+  - {label: "grade se", value: 0.0017812}
+  - {label: "age coef", value: 0.0368059}
+  - {label: "age se", value: 0.0031195}
+  - {label: "age2 coef", value: -0.0007133}
+  - {label: "age2 se", value: 0.00005}
+  - {label: "ttl_exp coef", value: 0.0290208}
+  - {label: "ttl_exp se", value: 0.002422}
+  - {label: "ttl_exp2 coef", value: 0.0003049}
+  - {label: "ttl_exp2 se", value: 0.0001162}
+  - {label: "tenure coef", value: 0.0392519}
+  - {label: "tenure se", value: 0.0017554}
+  - {label: "tenure2 coef", value: -0.0020035}
+  - {label: "tenure2 se", value: 0.0001193}
+  - {label: "2.race coef", value: -0.053053}
+  - {label: "2.race se", value: 0.0099926}
+  - {label: "not_smsa coef", value: -0.1308252}
+  - {label: "not_smsa se", value: 0.0071751}
+  - {label: "south coef", value: -0.0868922}
+  - {label: "south se", value: 0.0073032}
+  - {label: "_cons coef", value: 0.2387207}
+  - {label: "_cons se", value: 0.049469}
+  - {label: "sigma_u", value: 0.25790526}
+  - {label: "sigma_e", value: 0.29068923}
+  - {label: "rho", value: 0.44045273}
+  - {label: "Wald chi2(10)", value: 9244.74}

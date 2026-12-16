@@ -1719,6 +1719,185 @@ def _robust_discrete(rres, cluster_var, vce, sub):
     return rres
 
 
+def _rank_keep(M):
+    """Greedy column selection in order, keeping columns that increase rank."""
+    keep = []
+    basis = []
+    for j in range(M.shape[1]):
+        v = M[:, j].astype(float).copy()
+        for q in basis:
+            v = v - q * float(q @ v)
+        nv = float(np.sqrt(v @ v))
+        cn = float(np.sqrt(M[:, j] @ M[:, j]))
+        if cn > 0 and nv > 1e-9 * cn:
+            keep.append(j)
+            basis.append(v / nv)
+    return keep
+
+
+def _fit_xtreg_re(yvar, specs, panel_var, level=95, add_const=True, sample_mask=None):
+    """xtreg, re: Swamy-Arora GLS (default consistent sigma_u estimator).
+
+    sigma_e from within residuals with df N - n - #within-slopes; sigma_u
+    from the unweighted between regression with harmonic-mean T adjustment;
+    VCE from the transformed regression RSS/(N-K). Conventional VCE only.
+    """
+    d = _df()
+    specs = list(specs)
+    needed = [yvar] + _spec_vars(specs) + [panel_var]
+    mask = pd.Series(True, index=d.index)
+    for c in needed:
+        mask &= d[c].notna()
+    if sample_mask is not None:
+        sm_arr = np.asarray(sample_mask, dtype=bool)
+        if len(sm_arr) == len(d):
+            mask &= pd.Series(sm_arr, index=d.index)
+    sub = d.loc[mask].copy()
+    levels_store: dict = {}
+    X, names, levels_store = _expand_terms(sub, specs, levels_store)
+    # drop duplicate-named columns (e.g. c.x##c.x), keeping first occurrence
+    seen = set()
+    uniq_idx = []
+    for j, nm in enumerate(names):
+        if nm not in seen:
+            seen.add(nm)
+            uniq_idx.append(j)
+    Xv = X.to_numpy(dtype=float)[:, uniq_idx] if X.shape[1] else X.to_numpy(dtype=float)
+    slope_names = [names[j] for j in uniq_idx]
+    y = pd.to_numeric(sub[yvar], errors="coerce").to_numpy(dtype=float)
+    codes, uniques = pd.factorize(sub[panel_var], sort=False)
+    codes = np.asarray(codes)
+    n = int(len(uniques))
+    N = int(len(sub))
+    Ti = np.bincount(codes, minlength=n).astype(float)
+
+    def _gmeans(M):
+        out = np.zeros((n, M.shape[1]))
+        np.add.at(out, codes, M)
+        return out / Ti[:, None]
+
+    ybar_g = _gmeans(y.reshape(-1, 1)).ravel()
+    Xbar_g = _gmeans(Xv)
+    ybar = ybar_g[codes]
+    Xbar = Xbar_g[codes]
+    # within regression -> sigma_e
+    Xd = Xv - Xbar
+    yd = y - ybar
+    keepw = _rank_keep(Xd)
+    if keepw:
+        bw = np.linalg.lstsq(Xd[:, keepw], yd, rcond=None)[0]
+        rss_e = float(((yd - Xd[:, keepw] @ bw) ** 2).sum())
+    else:
+        rss_e = float((yd ** 2).sum())
+    df_e = N - n - len(keepw)
+    s2e = rss_e / df_e if df_e > 0 else np.nan
+    # full-model collinearity selection on [const, slopes]
+    full_cols = ([np.ones(N)] if add_const else []) + [Xv[:, j] for j in range(Xv.shape[1])]
+    full_names = (["_cons"] if add_const else []) + slope_names
+    Mfull = np.column_stack(full_cols) if full_cols else np.zeros((N, 0))
+    keep_full = _rank_keep(Mfull)
+    kept_names = [full_names[j] for j in keep_full]
+    dropped = [nm for nm in full_names if nm not in kept_names]
+    K = len(keep_full)
+    # between regression (unweighted panel means) -> sigma_u
+    mean_cols = ([np.ones(n)] if add_const else []) + [Xbar_g[:, j] for j in range(Xbar_g.shape[1])]
+    Mbar_full = np.column_stack(mean_cols) if mean_cols else np.zeros((n, 0))
+    Mb = Mbar_full[:, keep_full] if K else np.zeros((n, 0))
+    if K:
+        bb = np.linalg.lstsq(Mb, ybar_g, rcond=None)[0]
+        ssr_b = float(((ybar_g - Mb @ bb) ** 2).sum())
+    else:
+        ssr_b = float((ybar_g ** 2).sum())
+    Tbar = n / float((1.0 / Ti).sum()) if n else np.nan
+    s2u = ssr_b / (n - K) - s2e / Tbar if (n - K) > 0 else 0.0
+    s2u = max(float(s2u), 0.0) if s2u == s2u else 0.0
+    # GLS quasi-demeaning and fit on kept columns
+    theta_g = 1.0 - np.sqrt(s2e / (s2e + Ti * s2u)) if s2e == s2e and (s2e + Ti * s2u).min() > 0 else np.zeros(n)
+    theta = theta_g[codes]
+    ys = y - theta * ybar
+    Xs = (Mfull - theta[:, None] * Mbar_full[codes])[:, keep_full] if K else np.zeros((N, 0))
+    beta_k = np.linalg.lstsq(Xs, ys, rcond=None)[0] if K else np.zeros(0)
+    rss_star = float(((ys - Xs @ beta_k) ** 2).sum()) if K else float((ys ** 2).sum())
+    df_star = N - K
+    s2_star = rss_star / df_star if df_star > 0 else np.nan
+    if K:
+        try:
+            XtXinv = np.linalg.inv(Xs.T @ Xs)
+        except np.linalg.LinAlgError:
+            XtXinv = np.linalg.pinv(Xs.T @ Xs)
+    else:
+        XtXinv = np.zeros((0, 0))
+    Vk = s2_star * XtXinv
+    bse_k = np.sqrt(np.maximum(np.diag(Vk), 0.0)) if K else np.zeros(0)
+    z_k = beta_k / np.where(bse_k > 0, bse_k, np.nan)
+    p_k = 2 * _stats.norm.sf(np.abs(z_k))
+    pos = {full_names[j]: i for i, j in enumerate(keep_full)}
+    ordered = [nm for nm in slope_names if nm in pos] + (["_cons"] if "_cons" in pos else [])
+    params = pd.Series(dtype=float)
+    bse = pd.Series(dtype=float)
+    tvals = pd.Series(dtype=float)
+    pvals = pd.Series(dtype=float)
+    for nm in ordered:
+        i = pos[nm]
+        params[nm] = float(beta_k[i])
+        bse[nm] = float(bse_k[i])
+        tvals[nm] = float(z_k[i])
+        pvals[nm] = float(p_k[i])
+    if ordered:
+        idx = [pos[nm] for nm in ordered]
+        cov = pd.DataFrame(Vk[np.ix_(idx, idx)], index=ordered, columns=ordered)
+    else:
+        cov = pd.DataFrame()
+    slope_idx = [pos[nm] for nm in ordered if nm != "_cons"]
+    if slope_idx:
+        bs = beta_k[slope_idx]
+        Vs = Vk[np.ix_(slope_idx, slope_idx)]
+        try:
+            wald = float(bs @ np.linalg.solve(Vs, bs))
+        except np.linalg.LinAlgError:
+            wald = float(bs @ np.linalg.pinv(Vs) @ bs)
+        wald_df = float(len(slope_idx))
+        wald_p = float(_stats.chi2.sf(wald, wald_df))
+    else:
+        wald, wald_df, wald_p = np.nan, 0.0, np.nan
+
+    def _corr2(aa, bb_):
+        aa = np.asarray(aa, dtype=float)
+        bb_ = np.asarray(bb_, dtype=float)
+        if len(aa) < 2 or np.nanstd(aa) == 0 or np.nanstd(bb_) == 0:
+            return np.nan
+        return float(np.corrcoef(aa, bb_)[0, 1] ** 2)
+
+    beta_full = np.zeros(len(full_names))
+    for nm, i in pos.items():
+        beta_full[full_names.index(nm)] = beta_k[i]
+    xb = Mfull @ beta_full if full_names else np.zeros(N)
+    r2_overall = _corr2(xb, y)
+    r2_between = _corr2(Mbar_full @ beta_full, ybar_g) if full_names else np.nan
+    r2_within = _corr2((Mfull - Mbar_full[codes]) @ beta_full, y - ybar) if full_names else np.nan
+    sigma_e = float(np.sqrt(s2e)) if s2e == s2e and s2e >= 0 else np.nan
+    sigma_u = float(np.sqrt(s2u))
+    rho = float(s2u / (s2u + s2e)) if (s2u + s2e) > 0 else np.nan
+    res = {
+        "params": params, "bse": bse, "pvalues": pvals, "tvalues": tvals,
+        "cov": cov, "nobs": N, "df_resid": float(df_star if df_star > 0 else 0),
+        "r2": None, "r2_within": r2_within, "r2_between": r2_between, "r2_overall": r2_overall,
+        "family": "ols", "re": True, "cmd_name": "xtreg, re",
+        "yvar": yvar, "specs": specs, "levels": levels_store,
+        "fe_vars": [], "add_const": add_const, "dropped": dropped,
+        "sample": sub, "sample_index": list(sub.index),
+        "fitted_sample": pd.Series(xb, index=sub.index), "cluster_var": None,
+        "vce": "unadjusted", "level": level, "panel_var": panel_var,
+        "sigma_u": sigma_u, "sigma_e": sigma_e, "rho": rho,
+        "wald": wald, "wald_df": wald_df, "wald_pvalue": wald_p,
+        "llf": None, "f_stat": None, "llr": None,
+    }
+    globals()["_last"] = res
+    globals()["_estimates"]["__last__"] = res
+    globals()["_e"] = _e_from(res)
+    return res
+
+
 def _fit_iv(yvar, specs, exog_specs, instr_specs, estimator="2sls", vce="unadjusted", cluster_var=None, weights=None, weight_type=None, add_const=True, level=95, sample_mask=None, small=False):
     d = _df()
     specs = list(specs)
@@ -1923,9 +2102,17 @@ def _print_est(res):
         print(f"R2 = {_fmt_num(res['r2'])}")
     if res.get("llf") is not None and res["llf"] == res["llf"]:
         print(f"Log likelihood = {_fmt_num(res['llf'])}")
+    if res.get("r2_within") is not None and res["r2_within"] == res["r2_within"]:
+        print(f"R2 within = {_fmt_num(res['r2_within'])}")
+        print(f"R2 between = {_fmt_num(res['r2_between'])}")
+        print(f"R2 overall = {_fmt_num(res['r2_overall'])}")
+    if res.get("sigma_u") is not None and res["sigma_u"] == res["sigma_u"]:
+        print(f"sigma_u = {_fmt_num(res['sigma_u'])}")
+        print(f"sigma_e = {_fmt_num(res['sigma_e'])}")
+        print(f"rho = {_fmt_num(res['rho'])}")
     level = float(res.get("level", 95))
     alpha = 1 - level / 100.0
-    is_ols = fam == "ols" or bool(res.get("small"))
+    is_ols = (fam == "ols" and not res.get("re")) or bool(res.get("small"))
     print(f"Coef. Std. Err. {'t' if is_ols else 'z'} {'P>|t|' if is_ols else 'P>|z|'} [{level:.0f}% Conf. Interval]")
     for nm in res["params"].index:
         coef = float(res["params"][nm])
