@@ -2149,6 +2149,127 @@ def _fit_glm(yvar, specs, glm_family="binomial", glm_link="logit", denom_var=Non
     return res
 
 
+def _fit_mlogit(yvar, specs, base=None, rrr=False, add_const=True, level=95, sample_mask=None, cmd_name="mlogit"):
+    """Multinomial logistic regression via statsmodels MNLogit.
+
+    Stata parameterizes each non-base outcome against the base outcome.
+    statsmodels uses the first remapped category as its reference, so
+    outcomes are remapped with the base outcome first; MNLogitResults
+    params are var-major (all equations for one regressor, then the
+    next), reshaped here to (regressor, outcome) columns.
+    """
+    d = _df()
+    specs = list(specs)
+    needed = [yvar] + _spec_vars(specs)
+    mask = pd.Series(True, index=d.index)
+    for c in needed:
+        mask &= d[c].notna()
+    if sample_mask is not None:
+        sm_arr = np.asarray(sample_mask, dtype=bool)
+        if len(sm_arr) == len(d):
+            mask &= pd.Series(sm_arr, index=d.index)
+    sub = d.loc[mask].copy()
+    y = pd.to_numeric(sub[yvar], errors="coerce").to_numpy(dtype=float)
+    if not np.all(np.isfinite(y)):
+        raise RuntimeError("mlogit: dependent variable must be numeric")
+    cats = sorted(set(y.tolist()))
+    if len(cats) < 2:
+        raise RuntimeError("mlogit: dependent variable needs at least two outcomes")
+    if base is None:
+        base_outcome = cats[0]
+    else:
+        base_outcome = float(base)
+        if base_outcome not in cats:
+            raise RuntimeError(f"mlogit: baseoutcome({base_outcome:g}) is not an outcome of {yvar}")
+    others = [c for c in cats if c != base_outcome]
+    order = [base_outcome] + others
+    mp = {c: i for i, c in enumerate(order)}
+    yr = np.array([mp[v] for v in y], dtype=int)
+    levels_store: dict = {}
+    X, names, levels_store = _expand_terms(sub, specs, levels_store)
+    seen = set()
+    uniq_idx = []
+    for j, nm in enumerate(names):
+        if nm not in seen:
+            seen.add(nm)
+            uniq_idx.append(j)
+    Xv = X.to_numpy(dtype=float)[:, uniq_idx] if X.shape[1] else X.to_numpy(dtype=float)
+    slope_names = [names[j] for j in uniq_idx]
+    full_cols = [Xv[:, j] for j in range(Xv.shape[1])] + ([np.ones(len(sub))] if add_const else [])
+    full_names = slope_names + (["_cons"] if add_const else [])
+    Mfull = np.column_stack(full_cols) if full_cols else np.zeros((len(sub), 0))
+    keep = _rank_keep(Mfull)
+    kept_names = [full_names[j] for j in keep]
+    dropped = [nm for nm in full_names if nm not in kept_names]
+    Xs = Mfull[:, keep] if keep else np.zeros((len(sub), 0))
+    if Xs.shape[1] == 0:
+        raise RuntimeError("mlogit: no regressors retained")
+    rres = sm.MNLogit(yr, Xs).fit(disp=0)
+    p = Xs.shape[1]
+    jm1 = len(others)
+    P = np.asarray(rres.params, dtype=float).reshape(p, jm1)
+    S = np.asarray(rres.bse, dtype=float).reshape(p, jm1)
+    Z = P / np.where(S > 0, S, np.nan)
+    Pv = 2 * _stats.norm.sf(np.abs(Z))
+    try:
+        r0 = sm.MNLogit(yr, np.ones((len(sub), 1))).fit(disp=0)
+        llf0 = float(r0.llf)
+    except Exception:
+        llf0 = 0.0
+        for i in range(len(order)):
+            ci = float(np.sum(yr == i))
+            if ci > 0:
+                llf0 += ci * np.log(ci / len(sub))
+    llf = float(rres.llf)
+    llr = 2.0 * (llf - llf0)
+    nslopes = p - (1 if "_cons" in kept_names else 0)
+    llr_df = float(jm1 * nslopes)
+    pseudo = 1.0 - llf / llf0 if llf0 else np.nan
+    try:
+        fitted = np.asarray(rres.predict(Xs), dtype=float)
+    except Exception:
+        fitted = None
+    params_by = {}
+    bse_by = {}
+    t_by = {}
+    p_by = {}
+    for k, oc in enumerate(others):
+        params_by[oc] = pd.Series({kept_names[i]: float(P[i, k]) for i in range(p)})
+        bse_by[oc] = pd.Series({kept_names[i]: float(S[i, k]) for i in range(p)})
+        t_by[oc] = pd.Series({kept_names[i]: float(Z[i, k]) for i in range(p)})
+        p_by[oc] = pd.Series({kept_names[i]: float(Pv[i, k]) for i in range(p)})
+    res = {
+        "family": "mlogit", "cmd_name": cmd_name, "yvar": yvar, "specs": specs, "levels": levels_store,
+        "nobs": int(len(sub)), "df_resid": float(len(sub) - p), "level": level,
+        "llf": llf, "llr": float(llr), "llr_df": llr_df,
+        "llr_pvalue": float(_stats.chi2.sf(llr, llr_df)) if llr_df > 0 else np.nan,
+        "pseudo_r2": float(pseudo), "r2": None, "wald": None, "wald_df": 0.0, "wald_pvalue": None,
+        "f_stat": None, "deviance": None, "pearson": None,
+        "base_outcome": base_outcome, "outcomes": cats, "others": others, "rrr": bool(rrr),
+        "params_by_outcome": params_by, "bse_by_outcome": bse_by,
+        "tvalues_by_outcome": t_by, "pvalues_by_outcome": p_by,
+        "params": pd.Series(dtype=float), "bse": pd.Series(dtype=float),
+        "tvalues": pd.Series(dtype=float), "pvalues": pd.Series(dtype=float),
+        "cov": pd.DataFrame(), "dropped": dropped, "fe_vars": [], "add_const": add_const,
+        "sample": sub, "sample_index": list(sub.index),
+        "fitted_probs": pd.DataFrame(fitted, index=sub.index, columns=[str(c) for c in order]) if fitted is not None else None,
+        "fitted_sample": None, "cluster_var": None, "vce": "unadjusted",
+        "small": False, "re": False,
+        "beta_full": np.asarray(rres.params, dtype=float),
+        "cov_full": np.asarray(rres.cov_params(), dtype=float),
+        "kept_names": kept_names,
+    }
+    globals()["_last"] = res
+    globals()["_estimates"]["__last__"] = res
+    globals()["_e"] = _e_from(res)
+    return res
+
+
+def _mlogit_set_rrr(rrr):
+    if _last is not None and isinstance(_last, dict) and _last.get("family") == "mlogit":
+        _last["rrr"] = bool(rrr)
+
+
 def _fit_iv(yvar, specs, exog_specs, instr_specs, estimator="2sls", vce="unadjusted", cluster_var=None, weights=None, weight_type=None, add_const=True, level=95, sample_mask=None, small=False):
     d = _df()
     specs = list(specs)
@@ -2329,8 +2450,53 @@ def _fit_iv(yvar, specs, exog_specs, instr_specs, estimator="2sls", vce="unadjus
     return res
 
 
+def _print_mlogit(res):
+    print("mlogit")
+    print(f"Number of obs = {res['nobs']}")
+    if res.get("llr") is not None and res["llr"] == res["llr"]:
+        print(f"LR chi2({res.get('llr_df', 0):.0f}) = {_fmt_num(res['llr'])} Prob > chi2 = {_fmt_num(res.get('llr_pvalue'))}")
+    if res.get("llf") is not None and res["llf"] == res["llf"]:
+        print(f"Log likelihood = {_fmt_num(res['llf'])}")
+    if res.get("pseudo_r2") is not None and res["pseudo_r2"] == res["pseudo_r2"]:
+        print(f"Pseudo R2 = {_fmt_num(res['pseudo_r2'])}")
+    level = float(res.get("level", 95))
+    alpha = 1 - level / 100.0
+    crit = float(_stats.norm.ppf(1 - alpha / 2))
+    rrr = bool(res.get("rrr"))
+    print(f"{'RRR' if rrr else 'Coef.'} Std. Err. z P>|z| [{level:.0f}% Conf. Interval]")
+    print(res.get("yvar", ""))
+
+    def _oc_label(oc):
+        v = float(oc)
+        return str(int(v)) if v == int(v) else _fmt_num(v)
+
+    for oc in res["outcomes"]:
+        if oc == res["base_outcome"]:
+            print(f"{_oc_label(oc)} (base outcome)")
+            continue
+        print(f"{_oc_label(oc)}")
+        ps = res["params_by_outcome"][oc]
+        ss = res["bse_by_outcome"][oc]
+        ts = res["tvalues_by_outcome"][oc]
+        vs = res["pvalues_by_outcome"][oc]
+        for nm in ps.index:
+            coef = float(ps[nm])
+            se = float(ss[nm])
+            tv = float(ts[nm])
+            pv = float(vs[nm])
+            if rrr:
+                print(f"{nm} {_fmt_num(float(np.exp(coef)))} {_fmt_num(float(np.exp(coef) * se))} {_fmt_num(tv)} {_fmt_num(pv)} {_fmt_num(float(np.exp(coef - crit * se)))} {_fmt_num(float(np.exp(coef + crit * se)))}")
+            else:
+                print(f"{nm} {_fmt_num(coef)} {_fmt_num(se)} {_fmt_num(tv)} {_fmt_num(pv)} {_fmt_num(coef - crit * se)} {_fmt_num(coef + crit * se)}")
+    for nm in res.get("dropped", []):
+        print(f"note: {nm} omitted because of collinearity")
+
+
 def _print_est(res):
     fam = res.get("family", "")
+    if fam == "mlogit":
+        _print_mlogit(res)
+        return
     labels = {"ols": "reg", "logit": "logit", "probit": "probit", "poisson": "poisson", "ologit": "ologit", "nbreg": "nbreg"}
     print(labels.get(fam, fam))
     print(f"Number of obs = {res['nobs']}")
