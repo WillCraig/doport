@@ -2574,6 +2574,110 @@ class Translator:
     def cmd_regress(self, text, toks, stmt):
         return self._estimation(text, toks, stmt, "ols")
 
+    def cmd_ivregress(self, text, toks, stmt):
+        body, options = self._body_and_options(text, toks)
+        self._check_options(options, {"vce", "cluster", "robust", "small"})
+        if "small" in options and str(options["small"]).strip() not in ("", "small"):
+            raise Unsupported("ivregress small option malformed")
+        small = "small" in options
+        cluster_var = None
+        vce = "unadjusted"
+        if "cluster" in options:
+            cv = self._var_tokens(str(options["cluster"]))
+            if len(cv) != 1:
+                raise Unsupported("ivregress cluster() needs one variable")
+            cluster_var = self._require_plain_var(cv[0])
+            vce = "cluster"
+        if "vce" in options:
+            varg = self._split_ws_top(str(options["vce"]))
+            if not varg:
+                raise Unsupported("vce() needs an argument")
+            v0 = varg[0].lower()
+            if v0 == "robust":
+                vce = "robust"
+            elif v0 == "unadjusted":
+                vce = "unadjusted"
+            elif v0 == "cluster":
+                if len(varg) != 2:
+                    raise Unsupported("vce(cluster var) needs a cluster variable")
+                cluster_var = self._require_plain_var(varg[1])
+                vce = "cluster"
+            else:
+                raise Unsupported(f"ivregress vce({varg[0]}) is not supported (hc1/hc2/hc3 n/a for IV)")
+        if "robust" in options and vce != "cluster":
+            vce = "robust"
+        qual = self._split_qualifiers(body)
+        main = qual["main"].strip()
+        em = re.match(r"(2sls|liml|gmm|cue)\b", main, re.IGNORECASE)
+        if not em:
+            raise Unsupported("malformed ivregress (missing estimator keyword)")
+        estimator = em.group(1).lower()
+        if estimator not in ("2sls", "liml"):
+            raise Unsupported(f"ivregress estimator '{estimator}' is not supported (2sls/liml only)")
+        main = main[em.end() :].strip()
+        mtoks = lex_statement(main)
+        lparen = next((t for t in mtoks if t.type == "LPAR" and t.depth == 0), None)
+        if lparen is None:
+            raise Unsupported("ivregress needs (endogenous = instruments)")
+        depth = 0
+        rparen = None
+        for t in mtoks:
+            if t is lparen:
+                depth = 1
+                continue
+            if depth:
+                if t.type == "LPAR":
+                    depth += 1
+                elif t.type == "RPAR":
+                    depth -= 1
+                    if depth == 0:
+                        rparen = t
+                        break
+        if rparen is None or main[rparen.end :].strip():
+            raise Unsupported("malformed ivregress endogenous/instrument parentheses")
+        head = main[: lparen.start].strip()
+        inner = main[lparen.end : rparen.start]
+        itoks = lex_statement(inner)
+        eq = next((t for t in itoks if t.type == "EQUAL" and t.depth == 0), None)
+        if eq is None:
+            raise Unsupported("ivregress parentheses need endogenous = instruments")
+        endog_terms = self._var_tokens(inner[:eq.start])
+        instr_terms = self._var_tokens(inner[eq.end :])
+        if not endog_terms or not instr_terms:
+            raise Unsupported("ivregress needs endogenous and instrument lists")
+        for v in endog_terms:
+            if not VAR_RE.match(v):
+                raise Unsupported(f"endogenous regressor {v!r} must be a plain variable")
+        head_terms = self._var_tokens(head) if head else []
+        if not head_terms:
+            raise Unsupported("ivregress needs a dependent variable")
+        depvar = self._require_plain_var(head_terms[0])
+        exog_specs: list = []
+        for t in head_terms[1:]:
+            exog_specs.extend(self._term_specs(t))
+        endog_specs = [("c", v) for v in endog_terms]
+        specs = endog_specs + exog_specs
+        instr_specs: list = []
+        for t in instr_terms:
+            instr_specs.extend(self._term_specs(t))
+        wtype, wpy, wnotes = self._weight_code(qual["weight"]) if qual["weight"] else (None, None, [])
+        mask = self._mask_code(qual)
+        self.last_specs = specs
+        self.last_fe_vars = []
+        self._last_family = "ivregress"
+        kwargs = [f"estimator={estimator!r}", f"vce={vce!r}"]
+        if cluster_var:
+            kwargs.append(f"cluster_var={cluster_var!r}")
+        if wpy:
+            kwargs.append(f"weights=({wpy})")
+            kwargs.append(f"weight_type={wtype!r}")
+        if mask:
+            kwargs.append(f"sample_mask=({mask})")
+        if small:
+            kwargs.append("small=True")
+        call = f"_fit_iv({depvar!r}, {specs!r}, {exog_specs!r}, {instr_specs!r}, " + ", ".join(kwargs) + ")"
+        return wnotes + [f"_last = {call}", "_print_est(_last)"]
+
     def cmd_logit(self, text, toks, stmt):
         return self._estimation(text, toks, stmt, "logit")
 
