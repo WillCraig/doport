@@ -1,0 +1,3003 @@
+"""Translate parsed Stata statements into Python code.
+
+Design notes (see README/CONTRIBUTING for the full picture):
+
+* Macros are expanded sequentially while translating. Literal macros
+  (``local x 5``) are substituted as text and re-parsed; dynamic values
+  (``e(N)``, ``_b[x]``, loop variables that cannot be unrolled) become
+  sentinel identifiers mapped to Python expressions at runtime.
+* ``foreach``/``forvalues`` over literal lists are unrolled at translation
+  time (each iteration sees concrete macro values, so ``i.`v'`` and
+  ``gen `v'2`` work). Non-literal ``forvalues`` bounds fall back to a
+  Python loop where the loop variable may only be used in expression
+  position.
+* Anything not handled raises :class:`Unsupported` and the whole statement
+  is emitted as an ``# UNVERIFIED`` block -- never a partial translation.
+"""
+
+from __future__ import annotations
+
+import ast
+import fnmatch
+import re
+from itertools import combinations
+from pathlib import Path
+
+import pandas as pd
+from pandas.io.stata import StataReader
+
+from lark import Token, Tree
+
+from .parser import (
+    Statement,
+    Tok,
+    lex_statement,
+    parse_expr_tree,
+    split_do_file,
+    _skip_string,
+)
+from .runtime import PREAMBLE
+
+
+class Unsupported(Exception):
+    """Statement is outside the supported subset."""
+
+
+VAR_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+FACTOR_COMP_RE = re.compile(
+    r"^(?:(?P<kind>ib\d+|i\d*|bn\d*|b\d*|o|c)\.)?(?P<var>[A-Za-z_][A-Za-z0-9_]*)$"
+)
+
+ALIASES = {
+    "gen": "generate",
+    "g": "generate",
+    "sum": "summarize",
+    "summ": "summarize",
+    "tab": "tabulate",
+    "reg": "regress",
+    "dis": "display",
+    "desc": "describe",
+    "forv": "forvalues",
+    "cap": "capture",
+    "qui": "quietly",
+    "glo": "global",
+    "loc": "local",
+}
+
+PREFIXES = ("bysort", "by", "quietly", "noisily", "capture", "cap", "surely", "qui")
+BY_COMMANDS = {
+    "generate",
+    "replace",
+    "egen",
+    "summarize",
+    "count",
+    "tabulate",
+    "sort",
+}
+
+
+def _lit_repr(obj) -> str:
+    """repr() that renders float('nan') values as valid Python."""
+    if isinstance(obj, float) and obj != obj:
+        return "float('nan')"
+    if isinstance(obj, dict):
+        return "{" + ", ".join(f"{_lit_repr(k)}: {_lit_repr(v)}" for k, v in obj.items()) + "}"
+    if isinstance(obj, (list, tuple)):
+        inner = ", ".join(_lit_repr(v) for v in obj)
+        return f"({inner},)" if isinstance(obj, tuple) and len(obj) == 1 else f"{type(obj).__name__}([{inner}])" if isinstance(obj, list) else f"({inner})"
+    return repr(obj)
+
+
+class TranslationResult:
+    def __init__(self, code, unverified, supported, source_name=""):
+        self.code = code
+        self.unverified = unverified  # list[(lineno, original_text)]
+        self.supported = supported
+        self.source_name = source_name
+
+    @property
+    def unverified_count(self):
+        return len(self.unverified)
+
+
+class Translator:
+    def __init__(self, llm_hook=None, source_dir=None):
+        # llm_hook: optional callable(original_stata:str) -> python code str
+        self.llm_hook = llm_hook
+        self.source_dir = Path(source_dir) if source_dir else Path(".")
+        self.locals: dict[str, tuple[str, str]] = {}
+        self.globals: dict[str, tuple[str, str]] = {}
+        self.sentinels: dict[str, str] = {}
+        self._sentinel_n = 0
+        self.unverified: list[tuple[int, str]] = []
+        self.supported_linenos: set[int] = set()
+        self.label_defs: dict[str, dict] = {}
+        self.label_values: dict[str, str] = {}
+        self.panel_var = None
+        self.time_var = None
+        self.temp_n = 0
+        self.last_specs: list | None = None
+        self.last_fe_vars: list = []
+        self.stored_estimates: list[str] = []
+        self._est_counter = 0
+        self._known_columns: list[str] | None = None
+
+    # -- entry points -----------------------------------------------------
+
+    def translate(self, text: str, source_name: str = "<memory>") -> TranslationResult:
+        stmts = split_do_file(text)
+        lines, _ = self._stmts_raw(stmts)
+        supported = len(self.supported_linenos)
+        unverified = list(self.unverified)
+        header = (
+            f"# Translated by doport from {source_name}\n"
+            f"# Supported statements: {supported}; "
+            f"UNVERIFIED statements: {len(unverified)} "
+            f"(see '# UNVERIFIED' blocks below)\n"
+        )
+        code = header + PREAMBLE + "\n" + "\n".join(lines) + "\n"
+        return TranslationResult(code, unverified, supported, source_name)
+
+    def _stmts_raw(self, stmts: list[Statement]):
+        lines: list[str] = []
+        before = len(self.unverified)
+        idx = 0
+        while idx < len(stmts):
+            stmt = stmts[idx]
+            # `program define` without braces: body runs until `end`.
+            # The whole definition is one unverified unit; its body must
+            # not be translated as top-level code.
+            if (
+                not stmt.is_block
+                and stmt.text.strip()
+                and re.match(r"program\s+define\b", stmt.text.strip(), re.IGNORECASE)
+            ):
+                span = [stmt]
+                j = idx + 1
+                while j < len(stmts):
+                    s2 = stmts[j]
+                    span.append(s2)
+                    j += 1
+                    if (
+                        not s2.is_block
+                        and s2.text.strip()
+                        and s2.text.strip().split()[0].lower() == "end"
+                    ):
+                        break
+                fake = Statement("\n".join(s.original() for s in span), stmt.lineno)
+                lines.extend(
+                    self._unverified_lines(fake, "program define is not supported (see roadmap)")
+                )
+                idx = j
+                continue
+            try:
+                out = self._stmt_raw(stmt)
+                lines.extend(out)
+                self.supported_linenos.add(stmt.lineno)
+            except Unsupported as exc:
+                lines.extend(self._unverified_lines(stmt, str(exc)))
+            except Exception as exc:  # parser failures etc. -> unverified
+                lines.extend(self._unverified_lines(stmt, f"{type(exc).__name__}: {exc}"))
+            idx += 1
+        return lines, len(self.unverified) - before
+
+    def _unverified_lines(self, stmt: Statement, reason: str) -> list[str]:
+        original = stmt.original()
+        self.unverified.append((stmt.lineno, original))
+        first = original.strip().splitlines()[0] if original.strip() else ""
+        lines = [f"# UNVERIFIED (line {stmt.lineno}): {reason}"]
+        orig_lines = original.splitlines()
+        for ln in orig_lines[:20]:
+            lines.append(f"#   {ln}")
+        if len(orig_lines) > 20:
+            lines.append(f"#   ... ({len(orig_lines) - 20} more lines)")
+        lines.append(f"#   >>> {first}")
+        hook_code = None
+        if self.llm_hook is not None:
+            try:
+                hook_code = self.llm_hook(original)
+            except Exception:
+                hook_code = None
+        if hook_code:
+            lines.append("#   -- translation supplied by LLM hook (unverified):")
+            for ln in str(hook_code).splitlines():
+                lines.append(f"#   {ln}" if False else ln)
+        else:
+            lines.append("pass  # TODO: translate the Stata above manually")
+        return lines
+
+    def _stmt_raw(self, stmt: Statement) -> list[str]:
+        if stmt.is_block:
+            return self._dispatch_block(stmt)
+        expanded = self.expand_macros(stmt.text)
+        prefixes, rest = self._split_prefixes(expanded)
+        return self._with_prefixes(prefixes, rest, stmt, 0)
+
+    def _translate_text(self, text: str, lineno: int = 0):
+        """Translate a fragment (e.g. after `eststo name:`)."""
+        stmt = Statement(text.strip(), lineno)
+        before = len(self.unverified)
+        try:
+            lines = self._stmt_raw(stmt)
+            had_bad = len(self.unverified) > before
+            return lines, had_bad
+        except Unsupported as exc:
+            return self._unverified_lines(stmt, str(exc)), True
+
+    # -- prefixes ----------------------------------------------------------
+
+    def _split_prefixes(self, text: str):
+        prefixes = []
+        rest = text.strip()
+        while True:
+            m = re.match(r"(bysort|by|quietly|noisily|capture|cap|surely|qui)\b([^:]*):", rest)
+            if m:
+                kind = m.group(1)
+                kind = {"cap": "capture", "qui": "quietly"}.get(kind, kind)
+                prefixes.append((kind, m.group(2).strip()))
+                rest = rest[m.end() :].strip()
+                if not rest:
+                    break
+                continue
+            # colon-less form: `qui reg ...`, `cap confirm ...`
+            m2 = re.match(
+                r"(quietly|qui|capture|cap|noisily|surely)\s+(?=[A-Za-z_][A-Za-z0-9_]*)", rest
+            )
+            if not m2:
+                break
+            kind = {"cap": "capture", "qui": "quietly"}.get(m2.group(1), m2.group(1))
+            prefixes.append((kind, ""))
+            rest = rest[m2.end() :].strip()
+            if not rest:
+                break
+        return prefixes, rest
+
+    def _with_prefixes(self, prefixes, rest, stmt, idx) -> list[str]:
+        if idx >= len(prefixes):
+            return self._dispatch_simple(rest, stmt, stmt.text)
+        kind, args = prefixes[idx]
+        if kind in ("noisily", "surely"):
+            return self._with_prefixes(prefixes, rest, stmt, idx + 1)
+        if kind == "quietly":
+            inner = self._with_prefixes(prefixes, rest, stmt, idx + 1)
+            return ["with contextlib.redirect_stdout(io.StringIO()):"] + self._indent(inner)
+        if kind == "capture":
+            inner = self._with_prefixes(prefixes, rest, stmt, idx + 1)
+            return ["try:"] + self._indent(inner) + ["except Exception:", "    pass"]
+        if kind in ("by", "bysort"):
+            byvars = self._var_tokens(args)
+            for v in byvars:
+                self._require_plain_var(v)
+            cmd_word = rest.split()[0].lower() if rest.split() else ""
+            cmd_word = ALIASES.get(cmd_word, cmd_word)
+            if cmd_word not in BY_COMMANDS:
+                raise Unsupported(f"{kind} prefix is only supported for gen/replace/egen/summarize/count/tabulate/sort")
+            inner = self._with_prefixes(prefixes, rest, stmt, idx + 1)
+            lines: list[str] = []
+            if kind == "bysort" and cmd_word not in ("sort",):
+                lines.append(
+                    f"df = df.sort_values(by={byvars!r}, na_position='last', kind='mergesort').reset_index(drop=True)"
+                )
+            lines.append("_parts = []")
+            lines.append(
+                f"for _bk, _subdf in df.groupby({byvars!r}, dropna=False, sort={kind == 'bysort'}):"
+            )
+            lines.append("    df = _subdf.copy()")
+            lines.extend(self._indent(inner))
+            lines.append("    _parts.append(df.copy())")
+            lines.append("df = pd.concat(_parts) if _parts else df")
+            if kind == "by":
+                lines.append("df = df.sort_index()")
+            lines.append("df = df.reset_index(drop=True)")
+            return lines
+        raise Unsupported(f"unsupported prefix {kind}")
+
+    @staticmethod
+    def _indent(lines: list[str]) -> list[str]:
+        return [("    " + ln if ln.strip() else ln) for ln in lines]
+
+    # -- blocks ------------------------------------------------------------
+
+    def _dispatch_block(self, stmt: Statement) -> list[str]:
+        if stmt.suffix:
+            raise Unsupported(f"unsupported block suffix {stmt.suffix!r} (e.g. else)")
+        header = self.expand_macros(stmt.header)
+        prefixes, header_rest = self._split_prefixes(header)
+        if prefixes:
+            raise Unsupported("prefixed blocks are not supported")
+        header = header_rest
+        words = header.split()
+        if not words:
+            raise Unsupported("empty block header")
+        cmd = words[0].lower()
+        cmd = ALIASES.get(cmd, cmd)
+        if cmd == "foreach":
+            return self._block_foreach(header, stmt)
+        if cmd == "forvalues":
+            return self._block_forvalues(header, stmt)
+        if cmd == "if":
+            return self._block_if(header, stmt)
+        if cmd == "while":
+            raise Unsupported("while loops are not supported (see README roadmap)")
+        if cmd == "program":
+            raise Unsupported("program define is not supported (see roadmap)")
+        raise Unsupported(f"unsupported block command '{words[0]}'")
+
+    def _block_foreach(self, header: str, stmt: Statement) -> list[str]:
+        toks = lex_statement(header)
+        # header: foreach VAR in ... | foreach VAR of ...
+        if len(toks) < 4:
+            raise Unsupported("malformed foreach")
+        loopvar = header[toks[1].start : toks[1].end]
+        if not VAR_RE.match(loopvar):
+            raise Unsupported("foreach loop variable must be a plain name")
+        kw_idx = None
+        kw = None
+        for i, t in enumerate(toks):
+            if t.depth == 0 and t.type == "NAME" and t.value in ("in", "of") and i > 1:
+                kw_idx, kw = i, t.value
+                break
+        if kw_idx is None:
+            raise Unsupported("foreach without in/of")
+        seg = header[toks[kw_idx].end :].strip()
+        items: list[str]
+        if kw == "of":
+            seg_toks = lex_statement(seg)
+            if seg_toks and seg_toks[0].value in ("varlist", "namelist", "numlist", "local", "varname", "token"):
+                subtype = seg_toks[0].value
+                rest = seg[seg_toks[0].end :].strip()
+                if subtype == "local":
+                    name_tok = rest.split()
+                    entry = self.locals.get(name_tok[0]) if name_tok else None
+                    if entry is None or entry[0] != "str":
+                        raise Unsupported("foreach of local with non-literal local")
+                    items = entry[1].split()
+                elif subtype == "numlist":
+                    items = self._numlist_values(rest)
+                else:
+                    items = self._var_tokens(rest)
+            else:
+                items = self._var_tokens(seg)
+        else:
+            seg_toks = lex_statement(seg)
+            if seg_toks and seg_toks[0].value == "numlist":
+                items = self._numlist_values(seg[seg_toks[0].end :].strip())
+            elif len(seg_toks) == 1 and seg_toks[0].type == "STRING":
+                items = self._decode_stata_string(seg_toks[0].value).split()
+            else:
+                # numeric list like 1 2 3 or range 1/5
+                try:
+                    items = self._numlist_values(seg)
+                except Unsupported:
+                    items = self._var_tokens(seg)
+        if len(items) > 1000:
+            raise Unsupported("foreach list too large to unroll")
+        lines: list[str] = []
+        for item in items:
+            self.locals[loopvar] = ("str", item)
+            body_lines, _ = self._stmts_raw(stmt.body)
+            lines.extend(body_lines)
+        return lines
+
+    def _block_forvalues(self, header: str, stmt: Statement) -> list[str]:
+        toks = lex_statement(header)
+        if len(toks) < 4 or toks[2].value != "=":
+            raise Unsupported("malformed forvalues (need `forvalues i = a/b`)")
+        loopvar = header[toks[1].start : toks[1].end]
+        spec = header[toks[2].end :].strip()
+        m = re.fullmatch(
+            r"(-?[\d.]+)\s*(?:\(\s*(-?[\d.]+)\s*\))?\s*/\s*(-?[\d.]+)", spec
+        )
+        if m:
+            start = float(m.group(1))
+            step = float(m.group(2)) if m.group(2) else 1.0
+            end = float(m.group(3))
+            vals = []
+            v = start
+            if step > 0:
+                while v <= end + 1e-9 and len(vals) <= 1000:
+                    vals.append(v)
+                    v += step
+            elif step < 0:
+                while v >= end - 1e-9 and len(vals) <= 1000:
+                    vals.append(v)
+                    v += step
+            else:
+                raise Unsupported("forvalues step is zero")
+            if len(vals) > 1000:
+                raise Unsupported("forvalues range too large to unroll")
+            lines: list[str] = []
+            for v in vals:
+                self.locals[loopvar] = ("str", self._fmt_num_literal(v))
+                body_lines, _ = self._stmts_raw(stmt.body)
+                lines.extend(body_lines)
+            return lines
+        # dynamic bounds: emit a Python loop (loop var in expr position only)
+        if "/" not in spec:
+            raise Unsupported("malformed forvalues range")
+        left, right = spec.split("/", 1)
+        left, right = left.strip(), right.strip()
+        step_code = "1"
+        start_code = left
+        mm = re.fullmatch(r"(.+)\((.+)\)", left)
+        if mm and "/" not in mm.group(1):
+            start_code, step_code = mm.group(1).strip(), mm.group(2).strip()
+        start_py = self._expr(start_code)
+        end_py = self._expr(right)
+        step_py = self._expr(step_code)
+        lines = [
+            f"_fv_start = int({start_py})",
+            f"_fv_end = int({end_py})",
+            f"_fv_step = int({step_py})",
+            "for __loopvar in range(_fv_start, _fv_end + (1 if _fv_step > 0 else -1), _fv_step):",
+        ]
+        self.locals[loopvar] = ("py", "__loopvar")
+        body_lines, _ = self._stmts_raw(stmt.body)
+        lines.extend(self._indent(body_lines))
+        return lines
+
+    def _block_if(self, header: str, stmt: Statement) -> list[str]:
+        cond = header[2:].strip()  # after 'if'
+        # strip one layer of wrapping parens
+        if cond.startswith("(") and cond.endswith(")"):
+            depth = 0
+            wraps = True
+            for i, ch in enumerate(cond):
+                if ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth -= 1
+                    if depth == 0 and i < len(cond) - 1:
+                        wraps = False
+                        break
+            if wraps:
+                cond = cond[1:-1].strip()
+        cond_py = self._expr(cond)
+        body_lines, _ = self._stmts_raw(stmt.body)
+        return [f"if bool({cond_py}):"] + self._indent(body_lines)
+
+    # -- macros ------------------------------------------------------------
+
+    def _sentinel(self, pycode: str) -> str:
+        self._sentinel_n += 1
+        tok = f"__S{self._sentinel_n}__"
+        self.sentinels[tok] = pycode
+        return tok
+
+    def _in_string_at(self, text: str, pos: int) -> bool:
+        i = 0
+        while i < len(text):
+            if text[i] == '"' or text.startswith('`"', i):
+                j = _skip_string(text, i)
+                if i <= pos < j:
+                    return True
+                i = j
+                continue
+            i += 1
+        return False
+
+    def _resolve_macro(self, content: str):
+        """Return ('str', text) or ('py', python_code) for a macro body."""
+        c = content.strip()
+        if not c:
+            return ("str", "")
+        m = re.fullmatch(r"r\((\w+)\)", c)
+        if m:
+            return ("py", f"_r.get({m.group(1).lower()!r}, np.nan)")
+        m = re.fullmatch(r"e\((\w+)\)", c)
+        if m:
+            key = m.group(1)
+            if key == "N":
+                return ("py", "_e.get('N', _e.get('nobs', np.nan))")
+            return ("py", f"_e.get({key!r}, _e.get({key.lower()!r}, np.nan))")
+        m = re.fullmatch(r"(_b|_se)\[\s*([^\]]+?)\s*\]", c)
+        if m:
+            fn = "_b_val" if m.group(1) == "_b" else "_se_val"
+            return ("py", f"{fn}({m.group(2).strip()!r})")
+        if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", c):
+            for env in (self.locals, self.globals):
+                if c in env:
+                    return env[c]
+            return ("py", f"_M.get({c!r}, '')")
+        raise Unsupported(f"extended macro syntax `{c}' is not supported")
+
+    def expand_macros(self, text: str) -> str:
+        backtick_re = re.compile(r"`([^'`]*)'")
+        global_re = re.compile(r"\$(?:\{([^}]*)\}|([A-Za-z_][A-Za-z0-9_]*))")
+        for _ in range(100):
+            replaced = False
+            for m in backtick_re.finditer(text):
+                if m.group(1).startswith('"'):
+                    continue  # compound string `"..."' -- not a macro
+                kind, payload = self._resolve_macro(m.group(1))
+                if kind == "str":
+                    repl = payload
+                else:
+                    tok = self._sentinel(payload)
+                    repl = "{" + tok + "}" if self._in_string_at(text, m.start()) else tok
+                text = text[: m.start()] + repl + text[m.end() :]
+                replaced = True
+                break
+            if replaced:
+                continue
+            m = global_re.search(text)
+            if m:
+                name = (m.group(1) or m.group(2) or "").strip()
+                if name in self.globals:
+                    kind, payload = self.globals[name]
+                elif re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
+                    kind, payload = ("py", f"_M.get({name!r}, '')")
+                else:
+                    raise Unsupported(f"extended global macro ${{{name}}} is not supported")
+                if kind == "str":
+                    repl = payload
+                else:
+                    tok = self._sentinel(payload)
+                    repl = "{" + tok + "}" if self._in_string_at(text, m.start()) else tok
+                text = text[: m.start()] + repl + text[m.end() :]
+                continue
+            return text
+        raise Unsupported("macro expansion did not converge")
+
+    # -- token / segment helpers -------------------------------------------
+
+    def _require_plain_var(self, name: str) -> str:
+        if name in self.sentinels:
+            raise Unsupported(f"variable name {name!r} depends on a runtime macro value")
+        if "__S" in name:
+            raise Unsupported(f"variable name {name!r} uses a dynamic macro in the name")
+        if not VAR_RE.match(name):
+            raise Unsupported(f"expected a plain variable name, got {name!r}")
+        return name
+
+    def _static_path_str(self, segment: str):
+        segment = segment.strip()
+        if "__S" in segment:
+            return None
+        try:
+            toks = lex_statement(segment)
+        except Exception:
+            return None
+        if len(toks) == 1 and toks[0].type == "STRING":
+            content = self._decode_stata_string(toks[0].value)
+            return None if "__S" in content else content.replace("\\", "/")
+        return segment.replace("\\", "/")
+
+    def _track_columns_for_path(self, path_str, lowercase=True):
+        if not path_str:
+            self._known_columns = None
+            return
+        candidates = [self.source_dir / path_str, Path(path_str)]
+        found = next((c for c in candidates if c.is_file()), None)
+        if found is None:
+            self._known_columns = None
+            return
+        try:
+            if found.suffix.lower() == ".dta":
+                reader = StataReader(str(found))
+                labels = reader.variable_labels
+                cols = list(labels() if callable(labels) else labels)
+                self._known_columns = cols
+            elif found.suffix.lower() in (".csv", ".txt"):
+                cols = list(pd.read_csv(found, nrows=0).columns)
+                self._known_columns = self._sanitize_like_runtime(cols, lowercase)
+            else:
+                self._known_columns = None
+        except Exception:
+            self._known_columns = None
+
+    @staticmethod
+    def _sanitize_like_runtime(names, lowercase=True):
+        out = []
+        seen = {}
+        for i, raw in enumerate(names):
+            s = "" if raw is None else str(raw)
+            if lowercase:
+                s = s.lower()
+            s = re.sub(r"[^A-Za-z0-9_]", "_", s)
+            if not s:
+                s = f"v{i + 1}"
+            if s[0].isdigit():
+                s = "_" + s
+            if s in seen:
+                seen[s] += 1
+                s = f"{s}_{seen[s]}"
+            else:
+                seen[s] = 1
+            out.append(s)
+        return out
+
+    def _var_tokens(self, segment: str, expand_wildcards: bool = True) -> list[str]:
+        toks = lex_statement(segment)
+        items: list[str] = []
+        cur_start = cur_end = None
+        for t in toks:
+            if t.depth != 0:
+                continue
+            if t.value in (",",):
+                continue
+            if cur_start is not None and t.start == cur_end:
+                cur_end = t.end
+                continue
+            if cur_start is not None:
+                items.append(segment[cur_start:cur_end])
+            cur_start, cur_end = t.start, t.end
+        if cur_start is not None:
+            items.append(segment[cur_start:cur_end])
+        items = [it.strip() for it in items if it.strip()]
+        if expand_wildcards and self._known_columns:
+            expanded: list[str] = []
+            for it in items:
+                if "*" in it or "?" in it:
+                    hits = [c for c in self._known_columns if fnmatch.fnmatchcase(c, it)]
+                    expanded.extend(hits if hits else [it])
+                else:
+                    expanded.append(it)
+            items = expanded
+        return items
+
+    def _find_top(self, toks: list[Tok], value: str, start: int = 0, type_name=None):
+        for i in range(start, len(toks)):
+            t = toks[i]
+            if t.depth != 0:
+                continue
+            if t.value == value and (type_name is None or t.type == type_name):
+                return i
+        return None
+
+    def _body_and_options(self, text: str, toks: list[Tok]):
+        """Split after-command text at first depth-0 comma."""
+        cmd_end = toks[0].end
+        comma = self._find_top(toks, ",", 1)
+        if comma is None:
+            return text[cmd_end:].strip(), {}
+        body = text[cmd_end : toks[comma].start].strip()
+        opt_text = text[toks[comma].end :].strip()
+        return body, self._parse_options(opt_text)
+
+    def _parse_options(self, opt_text: str) -> dict:
+        """Parse space/comma separated Stata options: `gen(x) robust level(90)`."""
+        if not opt_text.strip():
+            return {}
+        toks = lex_statement(opt_text)
+        opts: dict[str, object] = {}
+        i = 0
+        while i < len(toks):
+            t = toks[i]
+            if t.value == "," and t.depth == 0:
+                i += 1
+                continue
+            if t.type != "NAME":
+                raise Unsupported(f"cannot parse option near {opt_text[t.start : t.start + 20]!r}")
+            name = t.value
+            j = i + 1
+            if j < len(toks) and toks[j].value == "(":
+                depth = 1
+                k = j + 1
+                while k < len(toks) and depth:
+                    if toks[k].value == "(":
+                        depth += 1
+                    elif toks[k].value == ")":
+                        depth -= 1
+                    k += 1
+                if depth:
+                    raise Unsupported(f"unbalanced parens in option {name}()")
+                close = toks[k - 1]
+                opts[name] = opt_text[toks[j].end : close.start].strip()
+                i = k
+            else:
+                opts[name] = True
+                i = j
+        return opts
+
+    def _split_qualifiers(self, segment: str, toks: list[Tok] | None = None):
+        if toks is None:
+            toks = lex_statement(segment)
+        found: dict[str, int] = {}
+        for key in ("if", "in"):
+            idx = self._find_top(toks, key, 0, "NAME")
+            if idx is not None:
+                found[key] = idx
+        bracket = self._find_top(toks, "[", 0)
+        if bracket is not None:
+            found["weight"] = bracket
+        if not found:
+            return {"main": segment.strip(), "if": None, "in": None, "weight": None}
+        if "if" in found and sum(1 for t in toks if t.depth == 0 and t.type == "NAME" and t.value == "if") > 1:
+            raise Unsupported("multiple if qualifiers")
+        first = min(found.values(), key=lambda i: toks[i].start)
+        main = segment[: toks[first].start].strip()
+        out = {"main": main, "if": None, "in": None, "weight": None}
+        starts = sorted((toks[i].start, k, i) for k, i in found.items())
+        for pos, (st, key, idx) in enumerate(starts):
+            end = starts[pos + 1][0] if pos + 1 < len(starts) else len(segment)
+            piece = segment[toks[idx].end : end].strip()
+            if key == "weight":
+                # piece runs to end or next qualifier; bracket content is inside []
+                close = piece.find("]")
+                out["weight"] = piece[: close if close >= 0 else len(piece)].strip()
+            else:
+                out[key] = piece
+        return out
+
+    def _parse_in_specs(self, segment: str):
+        items = [it for it in re.split(r"[\s,]+", segment.strip()) if it]
+        if not items:
+            raise Unsupported("empty in range")
+        out = []
+        for item in items:
+            if "/" in item:
+                lo_s, hi_s = item.split("/", 1)
+            else:
+                lo_s = hi_s = item
+
+            def ep(s: str):
+                s = s.strip()
+                if s == "f":
+                    return ("a", 1)
+                if s == "l" or s == "":
+                    return ("e", 0)
+                if s.startswith("-"):
+                    return ("e", int(s[1:]) - 1)
+                return ("a", int(float(s)))
+
+            try:
+                out.append((ep(lo_s), ep(hi_s)))
+            except (ValueError, IndexError):
+                raise Unsupported(f"bad in-range {item!r}")
+        return out
+
+    def _mask_code(self, qual: dict):
+        parts = []
+        if qual.get("if"):
+            parts.append(f"_mask(({self._expr(qual['if'])}))")
+        if qual.get("in"):
+            parts.append(f"_in_mask({self._parse_in_specs(qual['in'])!r})")
+        if not parts:
+            return None
+        if len(parts) == 1:
+            return parts[0]
+        return "(" + " & ".join(f"({p})" for p in parts) + ")"
+
+    def _weight_code(self, weight_text):
+        if not weight_text:
+            return None, None, []
+        m = re.match(
+            r"^\s*(aweight|fweight|pweight|iweight|aw|fw|pw|iw)\s*=\s*(.+)\s*$",
+            weight_text,
+            re.DOTALL,
+        )
+        if not m:
+            raise Unsupported(f"cannot parse weight [{weight_text}]")
+        wtype, expr = m.group(1), m.group(2)
+        notes = []
+        norm = {"aw": "aw", "aweight": "aw", "fw": "fw", "fweight": "fw"}.get(wtype, "aw")
+        if wtype in ("pw", "pweight", "iw", "iweight"):
+            notes.append(
+                f"# note: [{wtype}=...] treated as aweight (point estimates match; "
+                "pweight SEs are approximate -- see README)"
+            )
+        return norm, self._expr(expr), notes
+
+    def _check_options(self, options: dict, allowed: set, ignore=()):
+        for name in options:
+            if name not in allowed and name not in ignore:
+                raise Unsupported(f"unsupported option {name}()")
+
+    @staticmethod
+    def _fmt_num_literal(v: float) -> str:
+        if float(v).is_integer():
+            return str(int(v))
+        return repr(float(v))
+
+    def _numlist_values(self, segment: str) -> list[str]:
+        items = [it for it in re.split(r"[\s,]+", segment.strip()) if it]
+        if not items:
+            raise Unsupported("empty numlist")
+        vals: list[str] = []
+        for item in items:
+            m = re.fullmatch(r"(-?[\d.]+)(?:\(\s*(-?[\d.]+)\s*\))?/(-?[\d.]+)", item)
+            if m:
+                start = float(m.group(1))
+                step = abs(float(m.group(2))) if m.group(2) else 1.0
+                end = float(m.group(3))
+                if end < start:
+                    step = -step
+                v = start
+                guard = 0
+                while (step > 0 and v <= end + 1e-9) or (step < 0 and v >= end - 1e-9):
+                    vals.append(self._fmt_num_literal(v))
+                    v += step
+                    guard += 1
+                    if guard > 10000:
+                        raise Unsupported("numlist too large")
+                continue
+            m2 = re.fullmatch(r"-?[\d.]+", item)
+            if not m2:
+                raise Unsupported(f"not a numlist item: {item!r}")
+            vals.append(self._fmt_num_literal(float(item)))
+        return vals
+
+    def _split_ws_top(self, text: str) -> list[str]:
+        """Split on whitespace at paren depth 0, respecting strings."""
+        parts: list[str] = []
+        i = 0
+        start = None
+        depth = 0
+        n = len(text)
+        while i < n:
+            c = text[i]
+            if c == '"' or text.startswith('`"', i):
+                j = _skip_string(text, i)
+                if start is None:
+                    start = i
+                i = j
+                continue
+            if c in "([":
+                depth += 1
+                if start is None:
+                    start = i
+                i += 1
+                continue
+            if c in ")]":
+                depth = max(depth - 1, 0)
+                i += 1
+                continue
+            if c.isspace() and depth == 0:
+                if start is not None:
+                    parts.append(text[start:i])
+                    start = None
+                i += 1
+                continue
+            if start is None:
+                start = i
+            i += 1
+        if start is not None:
+            parts.append(text[start:])
+        return parts
+
+    def _comma_segments(self, text: str) -> list[str]:
+        toks = lex_statement(text)
+        segs: list[str] = []
+        start = 0
+        for t in toks:
+            if t_depth_is(t, 0) and t.value == ",":
+                segs.append(text[start : t.start].strip())
+                start = t.end
+        segs.append(text[start:].strip())
+        return segs
+
+    # -- strings / filenames ------------------------------------------------
+
+    @staticmethod
+    def _decode_stata_string(tok: str) -> str:
+        if tok.startswith('`"') and tok.endswith("\"'"):
+            return tok[2:-2]
+        if tok.startswith('"') and tok.endswith('"') and len(tok) >= 2:
+            return tok[1:-1].replace('\\"', '"')
+        return tok
+
+    def _string_py(self, tok: str) -> str:
+        content = self._decode_stata_string(tok)
+        marker_re = re.compile(r"\{(__S\d+__)\}")
+        if not any(m.group(1) in self.sentinels for m in marker_re.finditer(content)):
+            return repr(content)
+        parts = marker_re.split(content)
+        out = []
+        for part in parts:
+            if part in self.sentinels:
+                out.append("{" + self.sentinels[part] + "}")
+            else:
+                esc = (
+                    part.replace("\\", "\\\\")
+                    .replace('"', '\\"')
+                    .replace("{", "{{")
+                    .replace("}", "}}")
+                )
+                out.append(esc)
+        return 'f"' + "".join(out) + '"'
+
+    def _path_py(self, segment: str) -> str:
+        segment = segment.strip()
+        if not segment:
+            raise Unsupported("missing filename")
+        toks = lex_statement(segment)
+        if len(toks) == 1 and toks[0].type == "STRING":
+            return self._string_py(toks[0].value)
+        if "__S" in segment:
+            # build an f-string over the raw segment
+            marker_re = re.compile(r"(__S\d+__)")
+            parts: list[str] = []
+            for part in marker_re.split(segment):
+                if part in self.sentinels:
+                    parts.append("{" + self.sentinels[part] + "}")
+                else:
+                    parts.append(part.replace("{", "{{").replace("}", "}}"))
+            return 'f"' + "".join(parts).replace('"', '\\"') + '"'
+        return repr(segment)
+
+    def _opt_string(self, arg) -> str:
+        if arg is True:
+            raise Unsupported("option needs an argument")
+        text = str(arg).strip()
+        toks = lex_statement(text)
+        if len(toks) == 1 and toks[0].type == "STRING":
+            return self._decode_stata_string(toks[0].value)
+        return text
+
+    # -- expression translation ---------------------------------------------
+
+    def _replace_bare_scalars(self, text: str) -> str:
+        """Replace bare e(N)/r(mean)/_b[x]/_se[x] scalars with sentinels."""
+        out: list[str] = []
+        i = 0
+        while i < len(text):
+            if text[i] == '"' or text.startswith('`"', i):
+                j = _skip_string(text, i)
+                out.append(text[i:j])
+                i = j
+                continue
+            prev_ok = i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_")
+            m = re.match(r"_(b|se)\[\s*([^\]]+?)\s*\]", text[i:])
+            if m and prev_ok:
+                fn = "_b_val" if m.group(1) == "b" else "_se_val"
+                out.append(self._sentinel(f"{fn}({m.group(2).strip()!r})"))
+                i += m.end()
+                continue
+            m = re.match(r"e\(\s*(\w+)\s*\)", text[i:])
+            if m and prev_ok:
+                key = m.group(1)
+                code = (
+                    "_e.get('N', _e.get('nobs', np.nan))"
+                    if key == "N"
+                    else f"_e.get({key!r}, _e.get({key.lower()!r}, np.nan))"
+                )
+                out.append(self._sentinel(code))
+                i += m.end()
+                continue
+            m = re.match(r"r\(\s*(\w+)\s*\)", text[i:])
+            if m and prev_ok:
+                out.append(self._sentinel(f"_r.get({m.group(1).lower()!r}, np.nan)"))
+                i += m.end()
+                continue
+            out.append(text[i])
+            i += 1
+        return "".join(out)
+
+    def _expr(self, text: str) -> str:
+        text = self._replace_bare_scalars(text.strip())
+        if not text:
+            raise Unsupported("empty expression")
+        try:
+            tree = parse_expr_tree(text)
+        except Unsupported:
+            raise
+        except Exception as exc:
+            raise Unsupported(f"cannot parse expression {text!r}: {exc}")
+        return self._walk_expr(tree)
+
+    def _name_py(self, name: str) -> str:
+        if name in self.sentinels:
+            return f"({self.sentinels[name]})"
+        if "__S" in name:
+            raise Unsupported(f"dynamic macro concatenated into name {name!r}")
+        if name == "_n":
+            return "_nser()"
+        if name == "_N":
+            return "len(df)"
+        if name == "_pi":
+            return "np.pi"
+        return f"df[{name!r}]"
+
+    def _token_py(self, tok: Token) -> str:
+        v = tok.value
+        if tok.type == "NUMBER":
+            if re.fullmatch(r"\d+", v):
+                return v
+            return repr(float(v))
+        if tok.type == "MISSING":
+            return "np.nan"
+        if tok.type == "STRING":
+            return self._string_py(v)
+        if tok.type == "NAME":
+            return self._name_py(v)
+        if tok.type == "MACRO":
+            content = v[1:-1].strip()
+            kind, payload = self._resolve_macro(content)
+            if kind == "str":
+                # a literal macro in expr position: re-parse as expression
+                return f"({self._expr(payload)})" if payload.strip() else "''"
+            return f"({payload})"
+        if tok.type == "GLOBALM":
+            name = v[1:].strip("{}")
+            if name in self.globals and self.globals[name][0] == "str":
+                return f"({self._expr(self.globals[name][1])})"
+            return f"_M.get({name!r}, '')"
+        raise Unsupported(f"unsupported token {v!r} in expression")
+
+    _OPS = {"+", "-", "*", "/", "^", "**", "&", "|", "==", "!=", ">=", "<=", ">", "<", "!", "~", ",", "(", ")"}
+
+    def _walk_expr(self, node) -> str:
+        if isinstance(node, Token):
+            return self._token_py(node)
+        data = node.data
+        children = node.children
+        if data == "expr":
+            return self._walk_expr(children[0])
+        if data in ("or_expr", "and_expr", "cmp_expr", "add_expr", "mul_expr"):
+            operands: list[str] = []
+            ops: list[str] = []
+            for ch in children:
+                if isinstance(ch, Token) and ch.value in self._OPS:
+                    ops.append(ch.value)
+                else:
+                    operands.append(self._walk_expr(ch))
+            if data == "or_expr":
+                out = operands[0]
+                for o in operands[1:]:
+                    out = f"_or({out}, {o})"
+                return out
+            if data == "and_expr":
+                out = operands[0]
+                for o in operands[1:]:
+                    out = f"_and({out}, {o})"
+                return out
+            if data == "cmp_expr":
+                fnmap = {"==": "_eq", "!=": "_ne", ">": "_gt", "<": "_lt", ">=": "_ge", "<=": "_le"}
+                out = operands[0]
+                for op, o in zip(ops, operands[1:]):
+                    out = f"{fnmap[op]}({out}, {o})"
+                return out
+            if data == "add_expr":
+                out = operands[0]
+                for op, o in zip(ops, operands[1:]):
+                    out = f"(({out}) {'+' if op == '+' else '-'} ({o}))"
+                return out
+            # mul_expr
+            out = operands[0]
+            for op, o in zip(ops, operands[1:]):
+                out = f"_div({out}, {o})" if op == "/" else f"(({out}) * ({o}))"
+            return out
+        if data == "pow_expr":
+            operands = [self._walk_expr(ch) for ch in children if not (isinstance(ch, Token) and ch.value in self._OPS)]
+            if len(operands) == 1:
+                return operands[0]
+            return f"_pow({operands[0]}, {operands[1]})"
+        if data == "unary":
+            if isinstance(children[0], Token) and children[0].value in ("-", "!", "~", "+"):
+                op = children[0].value
+                operand = self._walk_expr(children[1])
+                if op == "-":
+                    return f"(-({operand}))"
+                if op == "+":
+                    return f"({operand})"
+                return f"_not({operand})"
+            return self._walk_expr(children[0])
+        if data == "atom":
+            inner = [
+                ch
+                for ch in children
+                if not (isinstance(ch, Token) and ch.value in ("(", ")"))
+            ]
+            return self._walk_expr(inner[0])
+        if data == "func_call":
+            return self._walk_func(children)
+        raise Unsupported(f"unsupported expression node {data}")
+
+    def _walk_func(self, children) -> str:
+        fname = children[0].value.lower()
+        args = [
+            self._walk_expr(ch)
+            for ch in children[1:]
+            if not (isinstance(ch, Token) and ch.value in (",", "(", ")"))
+        ]
+        simple = {
+            "abs": ("_abs", 1),
+            "exp": ("np.exp", 1),
+            "ln": ("np.log", 1),
+            "log": ("np.log", 1),
+            "log10": ("np.log10", 1),
+            "sqrt": ("np.sqrt", 1),
+            "floor": ("np.floor", 1),
+            "ceil": ("np.ceil", 1),
+            "int": ("np.trunc", 1),
+            "sin": ("_sin", 1),
+            "cos": ("_cos", 1),
+            "tan": ("_tan", 1),
+            "asin": ("_asin", 1),
+            "acos": ("_acos", 1),
+            "atan": ("_atan", 1),
+            "sinh": ("_sinh", 1),
+            "cosh": ("_cosh", 1),
+            "tanh": ("_tanh", 1),
+            "sign": ("_sign", 1),
+            "length": ("_strlen", 1),
+            "ustrlen": ("_strlen", 1),
+            "upper": ("_str_upper", 1),
+            "lower": ("_str_lower", 1),
+            "trim": ("_trim_stata", 1),
+            "real": ("_real", 1),
+        }
+        if fname in simple:
+            fn, n = simple[fname]
+            if len(args) != n:
+                raise Unsupported(f"{fname}() takes {n} argument(s) here")
+            return f"{fn}({args[0]})"
+        if fname == "round":
+            if len(args) == 1:
+                return f"_round_stata({args[0]})"
+            if len(args) == 2:
+                return f"_round_stata({args[0]}, {args[1]})"
+            raise Unsupported("round() takes 1-2 arguments")
+        if fname == "mod":
+            if len(args) != 2:
+                raise Unsupported("mod() takes 2 arguments")
+            return f"_mod({args[0]}, {args[1]})"
+        if fname == "cond":
+            if len(args) != 3:
+                raise Unsupported("cond() takes 3 arguments")
+            return f"_cond({args[0]}, {args[1]}, {args[2]})"
+        if fname in ("min", "max"):
+            fn = "_rowmin" if fname == "min" else "_rowmax"
+            return f"{fn}([{', '.join(args)}])"
+        if fname == "missing":
+            out = f"_is_missing_fn({args[0]})"
+            for a in args[1:]:
+                out = f"_or({out}, _is_missing_fn({a}))"
+            return out
+        if fname == "inrange":
+            if len(args) != 3:
+                raise Unsupported("inrange() takes 3 arguments")
+            return f"_inrange({args[0]}, {args[1]}, {args[2]})"
+        if fname == "inlist":
+            if len(args) < 2:
+                raise Unsupported("inlist() needs at least 2 arguments")
+            return f"_inlist({args[0]}, [{', '.join(args[1:])}])"
+        if fname == "substr":
+            if len(args) == 2:
+                return f"_substr({args[0]}, {args[1]})"
+            if len(args) == 3:
+                return f"_substr({args[0]}, {args[1]}, {args[2]})"
+            raise Unsupported("substr() takes 2-3 arguments")
+        if fname == "strpos":
+            if len(args) != 2:
+                raise Unsupported("strpos() takes 2 arguments")
+            return f"_strpos({args[0]}, {args[1]})"
+        if fname == "string":
+            if len(args) != 1:
+                raise Unsupported("string(x, fmt) with a format is not supported")
+            return f"_stringify({args[0]})"
+        if fname == "clip":
+            if len(args) != 3:
+                raise Unsupported("clip() takes 3 arguments")
+            return f"_clip({args[0]}, {args[1]}, {args[2]})"
+        raise Unsupported(f"unsupported function {fname}()")
+
+    # -- dispatch ------------------------------------------------------------
+
+    def _dispatch_simple(self, text: str, stmt: Statement, original: str = "") -> list[str]:
+        text = text.strip()
+        if not text:
+            return []
+        try:
+            toks = lex_statement(text)
+        except Exception as exc:
+            raise Unsupported(f"cannot tokenize: {exc}")
+        if not toks:
+            return []
+        cmd_raw = toks[0].value.lower()
+        canonical = ALIASES.get(cmd_raw, cmd_raw)
+        if not re.fullmatch(r"[a-z_][a-z0-9_]*", canonical):
+            raise Unsupported(f"not a command: {cmd_raw!r}")
+        method = getattr(self, f"cmd_{canonical}", None)
+        if method is None:
+            raise Unsupported(f"unsupported command '{cmd_raw}'")
+        lines = method(text, toks, stmt)
+        if canonical in ("merge", "append", "collapse", "reshape", "drop", "keep", "rename", "clear"):
+            self._known_columns = None
+        return lines
+
+    # -- simple data commands -------------------------------------------------
+
+    def cmd_clear(self, text, toks, stmt):
+        body, options = self._body_and_options(text, toks)
+        args = self._var_tokens(body)
+        lines = ["df = pd.DataFrame()", "_last = None", "_e = {}"]
+        if args and args[0] == "all":
+            self.locals.clear()
+            self.globals.clear()
+            lines += ["_estimates.clear()", "_M.clear()", "_r.clear()"]
+        elif args:
+            raise Unsupported("clear with arguments other than 'all' is not supported")
+        return lines
+
+    def cmd_use(self, text, toks, stmt):
+        body, options = self._check_opts(text, toks, {"clear"})
+        # body: [varlist] [using] filename
+        using_idx = None
+        body_toks = lex_statement(body)
+        for i, t in enumerate(body_toks):
+            if t.depth == 0 and t.type == "NAME" and t.value == "using":
+                using_idx = i
+                break
+        varlist: list[str] = []
+        if using_idx is not None:
+            varpart = body[: body_toks[using_idx].start].strip()
+            filepart = body[body_toks[using_idx].end :].strip()
+            if varpart:
+                varlist = self._var_tokens(varpart)
+                for v in varlist:
+                    self._require_plain_var(v)
+        else:
+            filepart = body
+        path_py = self._path_py(filepart)
+        self._track_columns_for_path(self._static_path_str(filepart))
+        if varlist:
+            self._known_columns = [c for c in varlist if not self._known_columns or c in self._known_columns]
+        colsel = f"[[{varlist!r}]]" if varlist else ""
+        return [
+            f"df = pd.read_stata(_stata_path({path_py}), convert_categoricals=False){colsel}.reset_index(drop=True)"
+        ]
+
+    def cmd_save(self, text, toks, stmt):
+        return self._save_impl(text, toks, version=None)
+
+    def cmd_saveold(self, text, toks, stmt):
+        return self._save_impl(text, toks, version=104)
+
+    def _save_impl(self, text, toks, version):
+        body, options = self._body_and_options(text, toks)
+        self._check_options(options, {"replace", "traditional", "oldformat", "dta", "version"})
+        if "version" in options:
+            raise Unsupported("save, version() is not supported")
+        path_py = self._path_py(body)
+        if version:
+            return [f"df.to_stata(_stata_path({path_py}), version={version})"]
+        return [f"df.to_stata(_stata_path({path_py}))"]
+
+    def _check_opts(self, text, toks, allowed, ignore=()):
+        body, options = self._body_and_options(text, toks)
+        self._check_options(options, allowed, ignore)
+        return body, options
+
+    def cmd_import(self, text, toks, stmt):
+        words = self._var_tokens(text[toks[0].end : toks[1].end if len(toks) > 1 else len(text)])
+        first = words[0].lower() if words else ""
+        body, options = self._body_and_options(text, toks)
+        if first == "excel":
+            return self._import_excel(body, options)
+        if first != "delimited":
+            raise Unsupported(f"import {first} is not supported (delimited/excel only)")
+        return self._import_delimited(body, options)
+
+    def _import_delimited(self, body: str, options: dict):
+        self._check_options(
+            options,
+            {"varnames", "stringcols", "numericcols", "delimiter", "case", "clear", "encoding", "allnumeric", "charset"},
+        )
+        if "allnumeric" in options:
+            raise Unsupported("import delimited, allnumeric is not supported")
+        if "charset" in options:
+            raise Unsupported("import delimited, charset() is not supported")
+        encoding = options.get("encoding")
+        if encoding and str(encoding).lower() not in ("utf-8", "utf8"):
+            raise Unsupported("import delimited with non-UTF-8 encoding is not supported")
+        varnames = options.get("varnames", True)
+        varnames_i = 1
+        if varnames is not True:
+            try:
+                varnames_i = int(str(varnames).strip())
+            except ValueError:
+                raise Unsupported("import delimited varnames() must be a literal 0 or 1")
+        stringcols: list[str] = []
+        if "stringcols" in options:
+            stringcols = self._var_tokens(str(options["stringcols"]))
+        delimiter = None
+        if "delimiter" in options:
+            delimiter = self._opt_string(options["delimiter"])
+            if delimiter == r"\t" or delimiter.lower() == "tab":
+                delimiter = "\t"
+        lowercase = True
+        if "case" in options:
+            case = str(options["case"]).strip().lower()
+            if case == "preserve":
+                lowercase = False
+            elif case != "lower":
+                raise Unsupported("import delimited case() must be preserve or lower")
+        filepart = body.strip()
+        # drop leading 'delimited'/'using'
+        toks = lex_statement(filepart)
+        while toks and toks[0].type == "NAME" and toks[0].value in ("delimited", "using"):
+            filepart = filepart[toks[0].end :].strip()
+            toks = lex_statement(filepart)
+        path_py = self._path_py(filepart)
+        self._track_columns_for_path(self._static_path_str(filepart), lowercase=lowercase)
+        return [
+            f"df = _import_delimited(_stata_path({path_py}), delimiter={delimiter!r}, "
+            f"varnames={varnames_i}, stringcols={stringcols!r}, lowercase={lowercase})"
+        ]
+
+    def _import_excel(self, body: str, options: dict):
+        self._check_options(options, {"sheet", "firstrow", "cellrange", "allstring", "clear", "case", "locale"})
+        if "cellrange" in options:
+            raise Unsupported("import excel cellrange() is not supported")
+        filepart = body.strip()
+        toks = lex_statement(filepart)
+        while toks and toks[0].type == "NAME" and toks[0].value in ("excel", "using"):
+            filepart = filepart[toks[0].end :].strip()
+            toks = lex_statement(filepart)
+        path_py = self._path_py(filepart)
+        sheet = 0
+        if "sheet" in options:
+            raw = str(options["sheet"]).strip()
+            stoks = lex_statement(raw)
+            if len(stoks) == 1 and stoks[0].type == "STRING":
+                sheet = self._decode_stata_string(stoks[0].value)
+            else:
+                try:
+                    sheet = int(raw)
+                except ValueError:
+                    sheet = raw
+        firstrow = "firstrow" in options
+        lines = [
+            f"df = pd.read_excel(_stata_path({path_py}), sheet_name={sheet!r}, header={0 if firstrow else None})"
+        ]
+        if firstrow:
+            lines.append("df.columns = _sanitize_names(list(df.columns))")
+        lines.append("df = df.reset_index(drop=True)")
+        return lines
+
+    def cmd_export(self, text, toks, stmt):
+        body, options = self._body_and_options(text, toks)
+        btoks = lex_statement(body)
+        kind = btoks[0].value.lower() if btoks else ""
+        if kind != "delimited":
+            raise Unsupported("only export delimited is supported")
+        rest = body[btoks[0].end :].strip()
+        using_idx = None
+        rtoks = lex_statement(rest)
+        for i, t in enumerate(rtoks):
+            if t.depth == 0 and t.type == "NAME" and t.value == "using":
+                using_idx = i
+                break
+        varlist: list[str] = []
+        if using_idx is not None:
+            varpart = rest[: rtoks[using_idx].start].strip()
+            filepart = rest[rtoks[using_idx].end :].strip()
+            if varpart:
+                varlist = self._var_tokens(varpart)
+        else:
+            filepart = rest
+        self._check_options(options, {"replace", "delimiter", "quote"})
+        delim = "\t" if str(options.get("delimiter", ",")).lower() in ("tab", r"\t") else str(options.get("delimiter", ","))
+        if len(delim) != 1:
+            delim = self._opt_string(options.get("delimiter")) if "delimiter" in options else ","
+        path_py = self._path_py(filepart)
+        expr = "df" + (f"[{varlist!r}]" if varlist else "")
+        return [f"{expr}.to_csv(_stata_path({path_py}), sep={delim!r}, index=False)"]
+
+    def cmd_cd(self, text, toks, stmt):
+        body, options = self._body_and_options(text, toks)
+        if options:
+            raise Unsupported("cd with options is not supported")
+        if not body:
+            return ["_cd('')"]
+        return [f"_cd({self._path_py(body)})"]
+
+    def _gen_replace(self, text, toks, stmt, is_replace: bool):
+        body, options = self._body_and_options(text, toks)
+        if options:
+            raise Unsupported("gen/replace with options is not supported")
+        btoks = lex_statement(body)
+        eq = self._find_top(btoks, "=", 0)
+        if eq is None:
+            raise Unsupported("gen/replace needs `var = expr`")
+        target = body[: btoks[eq].start].strip()
+        self._require_plain_var(target)
+        rhs = body[btoks[eq].end :]
+        qual = self._split_qualifiers(rhs)
+        if qual["weight"]:
+            raise Unsupported("gen/replace does not take weights")
+        expr_py = self._expr(qual["main"])
+        mask = self._mask_code(qual)
+        if mask:
+            return [f"_gen_assign({target!r}, ({expr_py}), {mask})"]
+        return [f"_gen_assign({target!r}, ({expr_py}))"]
+
+    def cmd_generate(self, text, toks, stmt):
+        return self._gen_replace(text, toks, stmt, False)
+
+    def cmd_replace(self, text, toks, stmt):
+        return self._gen_replace(text, toks, stmt, True)
+
+    def cmd_egen(self, text, toks, stmt):
+        body, options = self._body_and_options(text, toks)
+        self._check_options(options, {"by", "missing", "label", "meanonly"})
+        if "label" in options or "meanonly" in options:
+            raise Unsupported("egen label/meanonly options are not supported")
+        btoks = lex_statement(body)
+        eq = self._find_top(btoks, "=", 0)
+        if eq is None:
+            raise Unsupported("egen needs `newvar = func(...)`")
+        target = body[: btoks[eq].start].strip()
+        self._require_plain_var(target)
+        rhs = body[btoks[eq].end :]
+        qual = self._split_qualifiers(rhs)
+        if qual["weight"]:
+            raise Unsupported("egen with weights is not supported")
+        main = qual["main"].strip()
+        m = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\s*\((.*)\)\s*$", main, re.DOTALL)
+        if not m:
+            raise Unsupported("egen RHS must be a function call")
+        func = m.group(1).lower()
+        arg_text = m.group(2).strip()
+        byvars: list[str] = []
+        if "by" in options:
+            byvars = self._var_tokens(str(options["by"]))
+            for v in byvars:
+                self._require_plain_var(v)
+        mask = self._mask_code(qual)
+        lines: list[str] = []
+        row_funcs = {
+            "rowmean": "mean(axis=1)",
+            "rowsum": "sum(axis=1, min_count=len)",
+            "rowtotal": "sum(axis=1)",
+            "rowmin": "min(axis=1)",
+            "rowmax": "max(axis=1)",
+        }
+        if func in row_funcs or func in ("rowmiss", "rowcount"):
+            if byvars:
+                raise Unsupported("row* egen functions do not take by()")
+            vars_ = self._var_tokens(arg_text)
+            for v in vars_:
+                self._require_plain_var(v)
+            if func == "rowmiss":
+                code = f"df[{vars_!r}].isna().sum(axis=1)"
+            elif func == "rowcount":
+                code = f"df[{vars_!r}].notna().sum(axis=1)"
+            elif func == "rowsum":
+                code = f"df[{vars_!r}].sum(axis=1, min_count={len(vars_)})"
+            else:
+                code = f"df[{vars_!r}].{row_funcs[func]}"
+            lines.append(f"_gen_assign({target!r}, ({code}), {mask})" if mask else f"_gen_assign({target!r}, ({code}))")
+            return lines
+        if func == "group":
+            vars_ = self._var_tokens(arg_text)
+            for v in vars_:
+                self._require_plain_var(v)
+            lines.append(
+                f"_gen_assign({target!r}, _egen_group(df, {vars_!r}, {mask}))"
+                if mask
+                else f"_gen_assign({target!r}, _egen_group(df, {vars_!r}))"
+            )
+            return lines
+        if func == "tag":
+            vars_ = self._var_tokens(arg_text)
+            if len(vars_) != 1:
+                raise Unsupported("egen tag() takes one variable")
+            self._require_plain_var(vars_[0])
+            lines.append(
+                f"_gen_assign({target!r}, _egen_tag(df, {vars_[0]!r}, {mask}))"
+                if mask
+                else f"_gen_assign({target!r}, _egen_tag(df, {vars_[0]!r}))"
+            )
+            return lines
+        if func in ("mean", "sum", "total", "count", "min", "max", "median", "pctile", "rank"):
+            expr_py = self._expr(arg_text) if func != "pctile" else None
+            pct_p = None
+            if func == "pctile":
+                segs = self._comma_segments(arg_text)
+                if len(segs) != 2:
+                    raise Unsupported("pctile() needs (var, p)")
+                expr_py = self._expr(segs[0])
+                pct_p = self._expr(segs[1])
+            lines.append(f"_v = ({expr_py})")
+            if mask:
+                lines.append(f"_v = _v.where({mask})")
+            if byvars:
+                gb = f"_v.groupby([df[{v!r}] for v in {byvars!r}], dropna=False)"
+                if func == "mean":
+                    code = f"{gb}.transform('mean')"
+                elif func in ("sum", "total"):
+                    code = f"{gb}.transform('sum')"
+                elif func == "count":
+                    code = f"{gb}.transform('count')"
+                elif func == "min":
+                    code = f"{gb}.transform('min')"
+                elif func == "max":
+                    code = f"{gb}.transform('max')"
+                elif func == "median":
+                    code = f"{gb}.transform('median')"
+                elif func == "rank":
+                    code = f"{gb}.rank()"
+                else:  # pctile
+                    code = f"{gb}.transform(lambda _s: _s.quantile(({pct_p})))"
+                    # quantile expects 0-1; Stata pctile p is 0-100 -> handled below
+                    code = f"{gb}.transform(lambda _s: _s.quantile(({pct_p}) / 100.0))"
+            else:
+                if func == "mean":
+                    code = "_v.mean()"
+                elif func in ("sum", "total"):
+                    code = "_v.sum()"
+                elif func == "count":
+                    code = "_v.count()"
+                elif func == "min":
+                    code = "_v.min()"
+                elif func == "max":
+                    code = "_v.max()"
+                elif func == "median":
+                    code = "_v.median()"
+                elif func == "rank":
+                    code = "_v.rank()"
+                else:
+                    code = f"_v.quantile(({pct_p}) / 100.0)"
+            lines.append(f"_gen_assign({target!r}, ({code}))")
+            return lines
+        raise Unsupported(f"unsupported egen function {func}()")
+
+    def _subset_vars_or_rows(self, text, toks, cmd: str) -> list[str]:
+        body, options = self._body_and_options(text, toks)
+        if options:
+            raise Unsupported(f"{cmd} with options is not supported")
+        qual = self._split_qualifiers(body)
+        vars_ = self._var_tokens(qual["main"]) if qual["main"] else []
+        has_qual = bool(qual["if"] or qual["in"])
+        if qual["weight"]:
+            raise Unsupported(f"{cmd} with weights is not supported")
+        if vars_ and has_qual:
+            raise Unsupported(f"{cmd} varlist combined with if/in is not supported")
+        mask = self._mask_code(qual)
+        if cmd == "drop":
+            if vars_ == ["_all"]:
+                return ["df = pd.DataFrame(columns=[])"]
+            if vars_:
+                for v in vars_:
+                    self._require_plain_var(v)
+                return [f"df = df.drop(columns={vars_!r}, errors='ignore').reset_index(drop=True)"]
+            if mask:
+                return [f"df = df.loc[~np.asarray({mask})].reset_index(drop=True)"]
+            raise Unsupported("drop with nothing to drop")
+        # keep
+        if vars_:
+            for v in vars_:
+                self._require_plain_var(v)
+            cols = ", ".join(repr(v) for v in vars_)
+            return [f"df = df[[{cols}]].reset_index(drop=True)"]
+        if mask:
+            return [f"df = df.loc[np.asarray({mask})].reset_index(drop=True)"]
+        raise Unsupported("keep with nothing to keep")
+
+    def cmd_drop(self, text, toks, stmt):
+        return self._subset_vars_or_rows(text, toks, "drop")
+
+    def cmd_keep(self, text, toks, stmt):
+        return self._subset_vars_or_rows(text, toks, "keep")
+
+    def cmd_rename(self, text, toks, stmt):
+        body, options = self._body_and_options(text, toks)
+        self._check_options(options, {"lower", "upper"})
+        names = self._var_tokens(body)
+        if len(names) != 2:
+            raise Unsupported("rename needs exactly old and new names")
+        old = self._require_plain_var(names[0])
+        new = self._require_plain_var(names[1])
+        if "lower" in options:
+            new = new.lower()
+        if "upper" in options:
+            new = new.upper()
+        return [f"df = df.rename(columns={{{old!r}: {new!r}}})"]
+
+    def cmd_label(self, text, toks, stmt):
+        body, options = self._body_and_options(text, toks)
+        toks2 = lex_statement(body)
+        if not toks2:
+            return ["# label (no-op)"]
+        sub = toks2[0].value.lower()
+        rest = body[toks2[0].end :].strip()
+        if sub == "var":
+            return [f"# label var (no-op): {rest}"]
+        if sub == "data":
+            return ["# label data (no-op)"]
+        if sub == "values":
+            parts = self._var_tokens(rest)
+            if len(parts) != 2:
+                raise Unsupported("label values needs var and label name")
+            self.label_values[parts[0]] = parts[1]
+            return [f"_label_values[{parts[0]!r}] = {parts[1]!r}"]
+        if sub == "define":
+            parts = self._split_ws_top(rest)
+            if len(parts) < 3:
+                raise Unsupported("label define needs a name and code/label pairs")
+            name = parts[0]
+            defs: dict = {}
+            i = 1
+            while i + 1 < len(parts) + 1 and i < len(parts):
+                if i + 1 >= len(parts):
+                    raise Unsupported("label define has an odd number of code/label items")
+                code_tok, lab_tok = parts[i], parts[i + 1]
+                ctoks = lex_statement(code_tok)
+                if len(ctoks) == 1 and ctoks[0].type == "STRING":
+                    key = self._decode_stata_string(ctoks[0].value)
+                elif len(ctoks) == 1 and ctoks[0].type == "NUMBER":
+                    fv = float(ctoks[0].value)
+                    key = int(fv) if fv.is_integer() else fv
+                elif len(ctoks) == 1 and ctoks[0].type == "MISSING":
+                    key = np_nan_key = float("nan")
+                else:
+                    raise Unsupported(f"label define code {code_tok!r} not supported")
+                ltoks = lex_statement(lab_tok)
+                if len(ltoks) == 1 and ltoks[0].type == "STRING":
+                    lab = self._decode_stata_string(ltoks[0].value)
+                else:
+                    lab = lab_tok
+                defs[key] = lab
+                i += 2
+            self.label_defs[name] = defs
+            lit_parts = []
+            for _k, _v in defs.items():
+                _krepr = "float('nan')" if isinstance(_k, float) and _k != _k else repr(_k)
+                lit_parts.append(f"{_krepr}: {_v!r}")
+            lit = "{" + ", ".join(lit_parts) + "}"
+            if "add" in options:
+                return [f"_label_defs.setdefault({name!r}, {{}}).update({lit})"]
+            return [f"_label_defs[{name!r}] = {lit}"]
+        if sub == "list":
+            parts = self._var_tokens(rest)
+            name = parts[0] if parts else ""
+            return [f"print(_label_defs.get({name!r}, {{}}))"]
+        raise Unsupported(f"label {sub} is not supported")
+
+    def _scalar_literal(self, text: str):
+        """Parse a number/string/missing literal to a Python value."""
+        text = text.strip()
+        toks = lex_statement(text)
+        if len(toks) == 1 and toks[0].type == "STRING":
+            return self._decode_stata_string(toks[0].value)
+        if len(toks) == 1 and toks[0].type == "NUMBER":
+            fv = float(toks[0].value)
+            return int(fv) if fv.is_integer() else fv
+        if len(toks) == 1 and toks[0].type == "MISSING":
+            return float("nan")
+        if len(toks) == 2 and toks[0].value == "-" and toks[1].type == "NUMBER":
+            fv = -float(toks[1].value)
+            return int(fv) if fv.is_integer() else fv
+        raise Unsupported(f"unsupported literal {text!r}")
+
+    def cmd_recode(self, text, toks, stmt):
+        body, options = self._body_and_options(text, toks)
+        self._check_options(options, {"gen", "generate", "auto", "name"})
+        if "auto" in options or "name" in options:
+            raise Unsupported("recode auto/name options are not supported")
+        gen = options.get("gen") or options.get("generate")
+        # split body at first '('
+        pidx = body.find("(")
+        if pidx < 0:
+            raise Unsupported("recode needs (...) rules")
+        vars_ = self._var_tokens(body[:pidx])
+        for v in vars_:
+            self._require_plain_var(v)
+        if not vars_:
+            raise Unsupported("recode needs a variable")
+        rules_text = body[pidx:]
+        # parse paren groups
+        groups: list[str] = []
+        depth = 0
+        start = None
+        i = 0
+        while i < len(rules_text):
+            if rules_text[i] == '"':
+                i = _skip_string(rules_text, i)
+                continue
+            if rules_text[i] == "(":
+                if depth == 0:
+                    start = i + 1
+                depth += 1
+            elif rules_text[i] == ")":
+                depth -= 1
+                if depth == 0 and start is not None:
+                    groups.append(rules_text[start:i])
+                    start = None
+            i += 1
+        rules = []
+        for g in groups:
+            if "=" not in g:
+                raise Unsupported(f"recode rule ({g}) needs =")
+            lhs, rhs = g.split("=", 1)
+            lhs, rhs = lhs.strip(), rhs.strip()
+            if lhs == "else":
+                raise Unsupported("recode else= rules are not supported")
+            target = self._scalar_literal(rhs)
+            if "/" in lhs and not (lhs.startswith('"')):
+                lo_s, hi_s = lhs.split("/", 1)
+                lo = self._scalar_literal(lo_s)
+                hi = self._scalar_literal(hi_s)
+                if isinstance(lo, float) and lo != lo or isinstance(hi, float) and hi != hi:
+                    raise Unsupported("recode ranges with missing endpoints are not supported")
+                rules.append(([("__range__", lo, hi)], target))
+            else:
+                rules.append(([self._scalar_literal(lhs)], target))
+        rules_repr = _lit_repr(rules)
+        lines = []
+        if gen:
+            new = self._require_plain_var(str(gen).strip().strip('"'))
+            if len(vars_) != 1:
+                raise Unsupported("recode gen() with multiple source vars is not supported")
+            lines.append(f"_gen_assign({new!r}, _recode_series(df[{vars_[0]!r}], {rules_repr}))")
+        else:
+            for v in vars_:
+                lines.append(f"_gen_assign({v!r}, _recode_series(df[{v!r}], {rules_repr}))")
+        return lines
+
+    def cmd_encode(self, text, toks, stmt):
+        body, options = self._body_and_options(text, toks)
+        self._check_options(options, {"gen", "generate", "label", "missing"})
+        gen = options.get("gen") or options.get("generate")
+        if not gen:
+            raise Unsupported("encode needs gen()")
+        var = self._require_plain_var(body.strip())
+        new = self._require_plain_var(str(gen).strip().strip('"'))
+        label_name = str(options["label"]).strip().strip('"') if "label" in options else None
+        if label_name and label_name in self.label_defs:
+            map_py = _lit_repr(self.label_defs[label_name])
+            return [f"_gen_assign({new!r}, _encode_series(df[{var!r}], {map_py}))"]
+        if label_name:
+            return [f"_gen_assign({new!r}, _encode_series(df[{var!r}], _label_defs.get({label_name!r})))"]
+        return [f"_gen_assign({new!r}, _encode_series(df[{var!r}]))"]
+
+    def cmd_decode(self, text, toks, stmt):
+        body, options = self._body_and_options(text, toks)
+        self._check_options(options, {"gen", "generate", "label", "missing"})
+        var = self._require_plain_var(body.strip())
+        gen = options.get("gen") or options.get("generate")
+        target = self._require_plain_var(str(gen).strip().strip('"')) if gen else var
+        label_name = None
+        if "label" in options:
+            label_name = str(options["label"]).strip().strip('"')
+        elif var in self.label_values:
+            label_name = self.label_values[var]
+        if label_name and label_name in self.label_defs:
+            map_py = _lit_repr(self.label_defs[label_name])
+            return [f"_gen_assign({target!r}, _decode_series(df[{var!r}], {map_py}))"]
+        if label_name:
+            return [f"_gen_assign({target!r}, _decode_series(df[{var!r}], _label_defs.get({label_name!r})))"]
+        return [f"_gen_assign({target!r}, _decode_series(df[{var!r}]))"]
+
+    def cmd_destring(self, text, toks, stmt):
+        body, options = self._body_and_options(text, toks)
+        self._check_options(options, {"gen", "generate", "replace", "ignore", "force", "dpcomma"})
+        if "dpcomma" in options:
+            raise Unsupported("destring dpcomma is not supported")
+        gen = options.get("gen") or options.get("generate")
+        replace = "replace" in options
+        if not gen and not replace:
+            raise Unsupported("destring needs gen() or replace")
+        ignore = ""
+        if "ignore" in options:
+            ignore = self._opt_string(options["ignore"])
+        vars_ = self._var_tokens(body)
+        for v in vars_:
+            self._require_plain_var(v)
+        force = "force" in options
+        lines = []
+        for v in vars_:
+            if gen:
+                gname = str(gen).strip().strip('"')
+                target = gname if len(vars_) == 1 else gname + v
+            else:
+                target = v
+            self._require_plain_var(target)
+            lines.append(
+                f"_gen_assign({target!r}, _destring_series(df[{v!r}], ignore={ignore!r}, force={force}))"
+            )
+        return lines
+
+    def cmd_tostring(self, text, toks, stmt):
+        body, options = self._body_and_options(text, toks)
+        self._check_options(options, {"gen", "generate", "replace", "force", "format", "u"})
+        if "format" in options or "u" in options:
+            raise Unsupported("tostring format()/u options are not supported")
+        gen = options.get("gen") or options.get("generate")
+        if not gen and "replace" not in options:
+            raise Unsupported("tostring needs gen() or replace")
+        vars_ = self._var_tokens(body)
+        for v in vars_:
+            self._require_plain_var(v)
+        lines = []
+        for v in vars_:
+            if gen:
+                gname = str(gen).strip().strip('"')
+                target = gname if len(vars_) == 1 else gname + v
+            else:
+                target = v
+            self._require_plain_var(target)
+            lines.append(f"_gen_assign({target!r}, _stringify(df[{v!r}]))")
+        return lines
+
+    def cmd_merge(self, text, toks, stmt):
+        body, options = self._body_and_options(text, toks)
+        words = body.strip().split(None, 1)
+        if not words or not re.fullmatch(r"[1m]:[1m]", words[0].strip()):
+            raise Unsupported("only merge 1:1 / 1:m / m:1 / m:m with explicit keys is supported")
+        mtype = words[0].strip()
+        rest = words[1] if len(words) > 1 else ""
+        rtoks = lex_statement(rest)
+        using_idx = None
+        for i, t in enumerate(rtoks):
+            if t.depth == 0 and t.type == "NAME" and t.value == "using":
+                using_idx = i
+                break
+        if using_idx is None:
+            raise Unsupported("merge needs using")
+        keys = self._var_tokens(rest[: rtoks[using_idx].start])
+        for k in keys:
+            self._require_plain_var(k)
+        filepart = rest[rtoks[using_idx].end :].strip()
+        self._check_options(options, {"keepusing", "nogenerate", "keep", "update", "replace", "indicator", "nokeep"})
+        if "update" in options or "replace" in options:
+            raise Unsupported("merge update/replace options are not supported")
+        if "nokeep" in options:
+            raise Unsupported("merge nokeep is not supported")
+        path_py = self._path_py(filepart)
+        lines = [f"_right = pd.read_stata(_stata_path({path_py}), convert_categoricals=False)"]
+        if "keepusing" in options:
+            ku = self._var_tokens(str(options["keepusing"]))
+            for v in ku:
+                self._require_plain_var(v)
+            cols = list(dict.fromkeys(list(keys) + ku))
+            lines.append(f"_right = _right[[c for c in {cols!r} if c in _right.columns]]")
+        lines.append(f"df = _merge_stata(df, _right, {keys!r}, {mtype!r})")
+        if "keep" in options:
+            keep_raw = str(options["keep"]).strip().lower()
+            mapping = {"master": 1, "using": 2, "match": 3}
+            vals = []
+            for w in re.split(r"[\s,]+", keep_raw):
+                if w in mapping:
+                    vals.append(mapping[w])
+                elif w:
+                    raise Unsupported(f"merge keep({w}) is not supported")
+            lines.append(f"df = df[df['_merge'].isin({vals!r})].reset_index(drop=True)")
+        if "nogenerate" in options:
+            lines.append("df = df.drop(columns=['_merge'], errors='ignore')")
+        elif "indicator" in options:
+            ind = self._require_plain_var(str(options["indicator"]).strip().strip('"'))
+            lines.append(f"df = df.rename(columns={{'_merge': {ind!r}}})")
+        return lines
+
+    def cmd_append(self, text, toks, stmt):
+        body, options = self._body_and_options(text, toks)
+        self._check_options(options, {"force", "nolabel", "endlabel", "clear"})
+        files = []
+        btoks = lex_statement(body)
+        for i, t in enumerate(btoks):
+            if t.depth == 0 and t.type == "NAME" and t.value == "using":
+                # filename runs to next 'using' or end
+                nxt = len(body)
+                for t2 in btoks[i + 1 :]:
+                    if t2.depth == 0 and t2.type == "NAME" and t2.value == "using":
+                        nxt = t2.start
+                        break
+                seg = body[t.end : nxt].strip()
+                files.append(self._path_py(seg))
+        if not files:
+            raise Unsupported("append needs using")
+        lines = []
+        for f in files:
+            lines.append(
+                f"df = pd.concat([df, pd.read_stata(_stata_path({f}), convert_categoricals=False)], ignore_index=True, sort=False)"
+            )
+        return lines
+
+    def cmd_collapse(self, text, toks, stmt):
+        body, options = self._body_and_options(text, toks)
+        self._check_options(options, {"by", "fast", "missing", "pw"})
+        if "fast" in options or "missing" in options or "pw" in options:
+            raise Unsupported("collapse fast/missing options are not supported")
+        if "[" in body:
+            raise Unsupported("weighted collapse is not supported")
+        byvars: list[str] = []
+        if "by" in options:
+            byvars = self._var_tokens(str(options["by"]))
+            for v in byvars:
+                self._require_plain_var(v)
+        # parse (func) varlist groups
+        specs: list[tuple[str, str, str]] = []
+        pos = 0
+        allowed = {"mean", "sum", "count", "min", "max", "median", "sd", "first", "last"}
+        while pos < len(body):
+            seg = body[pos:].lstrip()
+            off = len(body) - len(seg)
+            if seg.startswith("("):
+                close = seg.find(")")
+                if close < 0:
+                    raise Unsupported("collapse: unbalanced parens")
+                func = seg[1:close].strip().lower()
+                if func not in allowed:
+                    raise Unsupported(f"collapse function {func} is not supported")
+                pos = off + close + 1
+                rest = body[pos:]
+                nxt = rest.find("(")
+                chunk = rest if nxt < 0 else rest[:nxt]
+                for v in self._var_tokens(chunk):
+                    self._require_plain_var(v)
+                    specs.append((func, v, v))
+                pos = pos + (len(chunk) if nxt < 0 else nxt)
+            else:
+                nxt = seg.find("(")
+                chunk = seg if nxt < 0 else seg[:nxt]
+                for v in self._var_tokens(chunk):
+                    self._require_plain_var(v)
+                    specs.append(("mean", v, v))
+                pos = off + (len(seg) if nxt < 0 else nxt)
+            # skip whitespace
+            while pos < len(body) and body[pos].isspace():
+                pos += 1
+        if not specs:
+            raise Unsupported("collapse needs variables")
+        return [f"df = _collapse(df, {byvars!r}, {specs!r})"]
+
+    def cmd_reshape(self, text, toks, stmt):
+        body, options = self._body_and_options(text, toks)
+        words = body.strip().split(None, 1)
+        if not words:
+            raise Unsupported("reshape needs long/short")
+        kind = words[0].lower()
+        rest = words[1] if len(words) > 1 else ""
+        if kind == "long":
+            # stub is first token; i(...) / j(...) groups may follow
+            rtoks = lex_statement(rest)
+            if not rtoks:
+                raise Unsupported("reshape long needs a stub")
+            stub = rest[rtoks[0].start : rtoks[0].end]
+            self._require_plain_var(stub)
+            idvars = None
+            tail = rest[rtoks[0].end :]
+            for mname in ("i", "j"):
+                gm = re.search(rf"(?<![A-Za-z0-9_]){mname}\s*\(([^)]*)\)", tail)
+                if gm:
+                    if mname == "j":
+                        raise Unsupported("reshape long with existing j() variable is not supported")
+                    idvars = self._var_tokens(gm.group(1))
+            self._check_options(options, {"j", "string", "underscore", "i"})
+            if "j" not in options:
+                raise Unsupported("reshape long needs j(newvar)")
+            jvar = self._require_plain_var(str(options["j"]).strip().strip('"'))
+            if "i" in options and idvars is None:
+                idvars = self._var_tokens(str(options["i"]))
+            return [f"df = _reshape_long(df, {stub!r}, {jvar!r}, {idvars!r})"]
+        if kind in ("short", "wide"):
+            rtoks = lex_statement(rest)
+            if not rtoks:
+                raise Unsupported("reshape wide/short needs a stub")
+            stub = rest[rtoks[0].start : rtoks[0].end]
+            self._require_plain_var(stub)
+            self._check_options(options, {"i", "j", "string"})
+            if "i" not in options or "j" not in options:
+                raise Unsupported("reshape short needs i() and j()")
+            ivars = self._var_tokens(str(options["i"]))
+            jvar = self._require_plain_var(str(options["j"]).strip().strip('"'))
+            return [f"df = _reshape_short(df, {stub!r}, {ivars!r}, {jvar!r})"]
+        raise Unsupported(f"reshape {kind} is not supported")
+
+    def cmd_sort(self, text, toks, stmt):
+        body, options = self._body_and_options(text, toks)
+        self._check_options(options, {"stable"})
+        items = self._var_tokens(body)
+        if not items:
+            raise Unsupported("sort needs variables")
+        vars_, asc = [], []
+        for it in items:
+            if it.startswith("-"):
+                vars_.append(self._require_plain_var(it[1:]))
+                asc.append(False)
+            else:
+                vars_.append(self._require_plain_var(it.lstrip("+")))
+                asc.append(True)
+        kind = "mergesort" if "stable" in options else "quicksort"
+        return [
+            f"df = df.sort_values(by={vars_!r}, ascending={asc!r}, na_position='last', kind={kind!r}).reset_index(drop=True)"
+        ]
+
+    def cmd_gsort(self, text, toks, stmt):
+        body, options = self._body_and_options(text, toks)
+        if options:
+            raise Unsupported("gsort with options is not supported")
+        items = self._var_tokens(body)
+        if not items:
+            raise Unsupported("gsort needs variables")
+        vars_, asc = [], []
+        for it in items:
+            if it.startswith("-"):
+                vars_.append(self._require_plain_var(it[1:]))
+                asc.append(False)
+            else:
+                vars_.append(self._require_plain_var(it.lstrip("+")))
+                asc.append(True)
+        return [
+            f"df = df.sort_values(by={vars_!r}, ascending={asc!r}, na_position='last').reset_index(drop=True)"
+        ]
+
+    def cmd_duplicates(self, text, toks, stmt):
+        body, options = self._body_and_options(text, toks)
+        words = body.strip().split(None, 1)
+        if not words:
+            raise Unsupported("duplicates needs a subcommand")
+        sub = words[0].lower()
+        rest = words[1] if len(words) > 1 else ""
+        if sub == "drop":
+            self._check_options(options, {"force"})
+            vars_ = self._var_tokens(rest) if rest.strip() else []
+            for v in vars_:
+                self._require_plain_var(v)
+            subset = f"subset={vars_!r}" if vars_ else ""
+            sep = ", " if vars_ else ""
+            return [f"df = df.drop_duplicates({subset}{sep}keep='first').reset_index(drop=True)"]
+        if sub == "tag":
+            self._check_options(options, {"gen", "generate"})
+            gen = options.get("gen") or options.get("generate")
+            parts = self._var_tokens(rest)
+            if gen and not parts:
+                raise Unsupported("duplicates tag, gen() needs variables")
+            if gen:
+                target = self._require_plain_var(str(gen).strip().strip('"'))
+                vars_ = parts
+            else:
+                if not parts:
+                    raise Unsupported("duplicates tag needs a new variable name")
+                target = self._require_plain_var(parts[0])
+                vars_ = parts[1:]
+            if len(vars_) != 1:
+                raise Unsupported("duplicates tag with multiple variables is not supported (use egen group)")
+            self._require_plain_var(vars_[0])
+            return [f"_gen_assign({target!r}, _egen_tag(df, {vars_[0]!r}))"]
+        if sub == "list":
+            vars_ = self._var_tokens(rest) if rest.strip() else []
+            return [f"print(df[df.duplicated(subset={vars_!r} or None, keep=False)])"]
+        if sub == "report":
+            vars_ = self._var_tokens(rest) if rest.strip() else []
+            for v in vars_:
+                self._require_plain_var(v)
+            return [
+                f"_display(int(df.duplicated(subset={vars_!r} or None, keep=False).sum()), "
+                f"int(df.duplicated(subset={vars_!r} or None, keep='first').sum()))"
+            ]
+        raise Unsupported(f"duplicates {sub} is not supported")
+
+    def cmd_preserve(self, text, toks, stmt):
+        body, options = self._body_and_options(text, toks)
+        if body.strip() or options:
+            raise Unsupported("preserve with arguments is not supported")
+        return ["_preserve_stack.append(df.copy())"]
+
+    def cmd_restore(self, text, toks, stmt):
+        body, options = self._body_and_options(text, toks)
+        if body.strip() or options:
+            raise Unsupported("restore with arguments is not supported")
+        return ["df = _preserve_stack.pop()"]
+
+    # -- exploration / display -------------------------------------------------
+
+    def cmd_summarize(self, text, toks, stmt):
+        body, options = self._body_and_options(text, toks)
+        self._check_options(options, {"meanonly", "detail", "format", "level", "sepby", "addlabel"})
+        if "detail" in options:
+            raise Unsupported("summarize, detail is not supported")
+        if "sepby" in options or "level" in options or "addlabel" in options:
+            raise Unsupported("summarize sepby/level/addlabel options are not supported")
+        qual = self._split_qualifiers(body)
+        vars_ = self._var_tokens(qual["main"]) if qual["main"] else []
+        for v in vars_:
+            self._require_plain_var(v)
+        wtype, wpy, notes = self._weight_code(qual["weight"]) if qual["weight"] else (None, None, [])
+        mask = self._mask_code(qual)
+        vars_py = repr(vars_) if vars_ else "[c for c in df.columns if pd.api.types.is_numeric_dtype(df[c])]"
+        meanonly = "meanonly" in options
+        call = f"_summarize({vars_py}, mask={mask}, weights={wpy}, wtype={wtype!r}, meanonly={meanonly})"
+        return notes + [call]
+
+    def cmd_tabulate(self, text, toks, stmt):
+        body, options = self._body_and_options(text, toks)
+        self._check_options(
+            options,
+            {"gen", "generate", "nolab", "missing", "cell", "row", "col", "freq", "nofreq", "matcell", "matrow", "matcol", "summarize", "exact", "alllevels", "saving"},
+        )
+        for bad in ("cell", "row", "col", "nofreq", "matcell", "matrow", "matcol", "summarize", "saving"):
+            if bad in options:
+                raise Unsupported(f"tabulate {bad}() is not supported")
+        qual = self._split_qualifiers(body)
+        if qual["weight"]:
+            raise Unsupported("tabulate with weights is not supported")
+        vars_ = self._var_tokens(qual["main"]) if qual["main"] else []
+        if not (1 <= len(vars_) <= 2):
+            raise Unsupported("tabulate takes one or two variables")
+        for v in vars_:
+            self._require_plain_var(v)
+        gen = options.get("gen") or options.get("generate")
+        gen_prefix = str(gen).strip().strip('"') if gen else None
+        if gen_prefix and len(vars_) != 1:
+            raise Unsupported("tabulate gen() with two variables is not supported")
+        mask = self._mask_code(qual)
+        include_missing = "missing" in options
+        return [
+            f"_tabulate({vars_!r}, mask={mask}, gen_prefix={gen_prefix!r}, include_missing={include_missing})"
+        ]
+
+    def cmd_count(self, text, toks, stmt):
+        body, options = self._body_and_options(text, toks)
+        if options:
+            raise Unsupported("count with options is not supported")
+        qual = self._split_qualifiers(body)
+        if qual["main"].strip():
+            raise Unsupported("count with a varlist is not supported")
+        mask = self._mask_code(qual)
+        return [f"_count({mask})"]
+
+    def cmd_display(self, text, toks, stmt):
+        rest = text[toks[0].end :].strip()
+        if rest.startswith("in "):
+            raise Unsupported("display in smcl is not supported")
+        parts = self._split_ws_top(rest)
+        codes: list[str] = []
+        i = 0
+        while i < len(parts):
+            p = parts[i]
+            if p == "as" and i + 1 < len(parts):
+                i += 2
+                continue
+            if p == "_n":
+                codes.append("''")
+            elif p.startswith('"') or p.startswith('`"'):
+                codes.append(self._string_py(p))
+            else:
+                codes.append(f"({self._expr(p)})")
+            i += 1
+        if not codes:
+            return ["print()"]
+        return [f"_display({', '.join(codes)})"]
+
+    def cmd_describe(self, text, toks, stmt):
+        body, options = self._body_and_options(text, toks)
+        if options:
+            raise Unsupported("describe with options is not supported")
+        if body.strip():
+            # `describe` with a varlist describes a subset; bare form only
+            # (a filename argument would be a different command use).
+            raise Unsupported("describe with a varlist is not supported (bare describe only)")
+        return ["_describe()"]
+
+    _SET_IGNORE = {
+        "more", "graphics", "scheme", "matsize", "flavor", "type", "msg", "rmsg",
+        "trace", "maxvar", "varabbrev", "linesize", "delimiter", "dos", "unicodebom",
+        "total", "varcompact", "showmissings", "reproducible", "seed", "rng",
+    }
+
+    def cmd_set(self, text, toks, stmt):
+        body, options = self._body_and_options(text, toks)
+        parts = self._var_tokens(body)
+        if not parts:
+            raise Unsupported("set without arguments is not supported")
+        kind = parts[0].lower()
+        if kind == "seed":
+            if options:
+                raise Unsupported("set seed with options is not supported")
+            arg_text = body[body.find(parts[0]) + len(parts[0]) :].strip()
+            return [f"_set_seed(int(({self._expr(arg_text)})))"]
+        if kind == "obs":
+            raise Unsupported("set obs is not supported")
+        if kind in self._SET_IGNORE:
+            return [f"# set {kind} (no-op in Python): {body}"]
+        raise Unsupported(f"set {kind} is not supported")
+
+    # -- macros / locals ---------------------------------------------------------
+
+    def _local_global(self, text, toks, stmt, is_global: bool):
+        name_kind = "global" if is_global else "local"
+        rest = text[toks[0].end :].strip()
+        rtoks = lex_statement(rest) if rest else []
+        if not rtoks:
+            raise Unsupported(f"{name_kind} needs a macro name")
+        name = rest[rtoks[0].start : rtoks[0].end]
+        if not VAR_RE.match(name):
+            raise Unsupported(f"{name_kind} name must be a plain name")
+        after = rest[rtoks[0].end :].strip()
+        env = self.globals if is_global else self.locals
+        if not after:
+            env.pop(name, None)
+            return [f"_M.pop({name!r}, None)"]
+        if after.startswith("="):
+            expr_text = after[1:].strip()
+            py = self._expr(expr_text)
+            folded = self._try_fold_number(py)
+            if folded is not None:
+                env[name] = ("str", folded)
+                return [f"_M[{name!r}] = {folded!r}"]
+            env[name] = ("py", f"({py})")
+            return [f"_M[{name!r}] = ({py})"]
+        # quoted string (single string token consuming the rest)
+        atoks = lex_statement(after)
+        if len(atoks) == 1 and atoks[0].type == "STRING":
+            content = self._decode_stata_string(atoks[0].value)
+            if "{__S" in content or "__S" in content:
+                py = self._string_py(atoks[0].value)
+                env[name] = ("py", py)
+                return [f"_M[{name!r}] = {py}"]
+            env[name] = ("str", content)
+            return [f"_M[{name!r}] = {content!r}"]
+        # bare text/list
+        env[name] = ("str", after)
+        return [f"_M[{name!r}] = {after!r}"]
+
+    def _try_fold_number(self, py: str):
+        try:
+            tree = ast.parse(py, mode="eval")
+        except SyntaxError:
+            return None
+
+        def ok(node):
+            if isinstance(node, ast.Expression):
+                return ok(node.body)
+            if isinstance(node, ast.Constant):
+                return isinstance(node.value, (int, float))
+            if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Sub, ast.Mult, ast.Div)):
+                return ok(node.left) and ok(node.right)
+            if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd)):
+                return ok(node.operand)
+            return False
+
+        if not ok(tree):
+            return None
+        try:
+            val = eval(compile(tree, "<local>", "eval"), {"__builtins__": {}}, {})
+        except Exception:
+            return None
+        return self._fmt_num_literal(float(val))
+
+    def cmd_local(self, text, toks, stmt):
+        return self._local_global(text, toks, stmt, False)
+
+    def cmd_global(self, text, toks, stmt):
+        return self._local_global(text, toks, stmt, True)
+
+    def cmd_tempvar(self, text, toks, stmt):
+        body, options = self._body_and_options(text, toks)
+        names = self._var_tokens(body)
+        lines = []
+        for nm in names:
+            self.temp_n += 1
+            gen_name = f"__temp{self.temp_n}"
+            self.locals[nm] = ("str", gen_name)
+            lines.append(f"# tempvar {nm} -> {gen_name}")
+        return lines
+
+    def cmd_tempfile(self, text, toks, stmt):
+        body, options = self._body_and_options(text, toks)
+        names = self._var_tokens(body)
+        lines = []
+        for nm in names:
+            self.temp_n += 1
+            gen_name = f"__doport_temp{self.temp_n}.dta"
+            self.locals[nm] = ("str", gen_name)
+            lines.append(f"# tempfile {nm} -> {gen_name}")
+        return lines
+
+    # -- estimation ------------------------------------------------------------
+
+    def _parse_factor_component(self, part: str):
+        part = part.strip()
+        m = re.fullmatch(r"(\d+)\.([A-Za-z_][A-Za-z0-9_]*)", part)
+        if m:
+            return ("dummy", m.group(2), int(m.group(1)))
+        m = FACTOR_COMP_RE.fullmatch(part)
+        if not m:
+            raise Unsupported(f"unsupported varlist term {part!r}")
+        kind, var = m.group("kind"), m.group("var")
+        if kind is None:
+            return ("c", var)
+        if kind == "c":
+            return ("c", var)
+        if kind == "i":
+            return ("i", var, None)
+        if kind.startswith("ib"):
+            return ("i", var, int(kind[2:]))
+        if re.fullmatch(r"i\d+", kind):
+            return ("i", var, int(kind[1:]))
+        raise Unsupported(f"factor operator {kind}. is not supported (bn./o./b. unchecked)")
+
+    def _term_specs(self, token: str) -> list:
+        """Expand one varlist token to term specs.
+
+        `##` is factorial: a##b -> a + b + a#b (all non-empty subsets).
+        `#` alone is the interaction only: a#b.
+        """
+        token = token.strip()
+        if "*" in token or "(" in token:
+            raise Unsupported(f"wildcard/functional varlist terms are not supported: {token!r}")
+        parts = re.split(r"(##|#)", token)
+        if len(parts) == 1:
+            return [self._parse_factor_component(token)]
+        comps_raw = parts[0::2]
+        seps = parts[1::2]
+        comps = tuple(self._parse_factor_component(c) for c in comps_raw)
+        for comp in comps:
+            if comp[0] == "dummy":
+                raise Unsupported("level-specific terms inside interactions are not supported")
+        if all(s == "#" for s in seps):
+            return [("inter", comps, True)]
+        if not all(s == "##" for s in seps):
+            raise Unsupported("mixed ## and # in one term is not supported")
+        specs: list = []
+        for size in range(1, len(comps) + 1):
+            for subset in combinations(range(len(comps)), size):
+                sub = tuple(comps[i] for i in subset)
+                if size == 1:
+                    specs.append(sub[0])
+                else:
+                    specs.append(("inter", sub, False))
+        return specs
+
+    def _estimation(self, text, toks, stmt, family, fe_mode=None):
+        """fe_mode: None | 'absorb1' (areg) | 'absorbN' (reghdfe) | 'xtfe'"""
+        body, options = self._body_and_options(text, toks)
+        qual = self._split_qualifiers(body)
+        if qual["weight"] and fe_mode:
+            pass  # weights allowed below through generic path
+        wtype, wpy, wnotes = self._weight_code(qual["weight"]) if qual["weight"] else (None, None, [])
+        terms = self._var_tokens(qual["main"]) if qual["main"] else []
+        if len(terms) < 2:
+            raise Unsupported("estimation needs a dependent variable and at least one regressor")
+        depvar = self._require_plain_var(terms[0])
+        specs = []
+        for t in terms[1:]:
+            specs.extend(self._term_specs(t))
+        cluster_var = None
+        vce = "unadjusted"
+        add_const = True
+        level = 95
+        fe_vars: list[str] = []
+        panel_var = None
+        offset_py = None
+        display_ignore = {
+            "nolog", "noheader", "nolegend", "noprompt", "nofootnote", "coeflegend",
+            "noomitted", "omitted", "baselevels", "allbaselevels", "noskip", "sums",
+            "vsquish", "nose", "nocnsreturn", "or", "irr", "nooutheader", "check", "show",
+        }
+        ml_ignore = {"iterate", "maxiter", "technique", "difficult"}
+        allowed = display_ignore | {
+            "robust", "cluster", "vce", "nocons", "noconstant", "level",
+        }
+        if fe_mode == "absorb1":
+            allowed |= {"absorb"}
+        elif fe_mode == "absorbN":
+            allowed |= {"absorb", "compact", "keepsingletons", "tol", "dof", "residuals", "savefe", "fe", "noconstant"}
+        elif fe_mode == "xtfe":
+            allowed |= {"fe", "i", "t", "rhos", "theta"}
+        if family in ("logit", "probit", "poisson"):
+            allowed |= ml_ignore
+        if family in ("logit", "probit", "poisson"):
+            allowed |= {"offset", "exposure"}
+        if fe_mode == "absorbN":
+            for bad in ("residuals", "savefe", "dof"):
+                if bad in options:
+                    raise Unsupported(f"reghdfe {bad}() is not supported")
+        self._check_options(options, allowed)
+        if "cluster" in options:
+            cv = self._var_tokens(str(options["cluster"]))
+            if len(cv) != 1:
+                raise Unsupported("cluster() needs one variable")
+            cluster_var = self._require_plain_var(cv[0])
+            vce = "cluster"
+        if "vce" in options:
+            varg = self._split_ws_top(str(options["vce"]))
+            if not varg:
+                raise Unsupported("vce() needs an argument")
+            v0 = varg[0].lower()
+            if v0 == "robust":
+                vce = "robust"
+            elif v0 in ("hc1", "hc2", "hc3"):
+                vce = v0
+            elif v0 == "unadjusted":
+                vce = "unadjusted"
+            elif v0 == "cluster":
+                if len(varg) != 2:
+                    raise Unsupported("vce(cluster var) needs a cluster variable")
+                cluster_var = self._require_plain_var(varg[1])
+                vce = "cluster"
+            else:
+                raise Unsupported(f"vce({varg[0]}) is not supported")
+        if "or" in options or "irr" in options:
+            raise Unsupported("logit/probit/poisson , or/irr (odds ratios) is not supported")
+        if "robust" in options and vce != "cluster":
+            vce = "robust"
+        if "nocons" in options or "noconstant" in options:
+            add_const = False
+        if "level" in options:
+            try:
+                level = float(str(options["level"]).strip())
+            except ValueError:
+                raise Unsupported("level() must be a literal number")
+        if family == "ologit":
+            add_const = False
+        if fe_mode == "absorb1":
+            if "absorb" not in options:
+                raise Unsupported("areg needs absorb()")
+            fe_vars = self._var_tokens(str(options["absorb"]))
+            if len(fe_vars) != 1:
+                raise Unsupported("areg absorb() takes one variable")
+            self._require_plain_var(fe_vars[0])
+        elif fe_mode == "absorbN":
+            if "absorb" not in options:
+                raise Unsupported("reghdfe needs absorb()")
+            fe_vars = self._var_tokens(str(options["absorb"]))
+            for v in fe_vars:
+                self._require_plain_var(v)
+        elif fe_mode == "xtfe":
+            if "fe" not in options:
+                raise Unsupported("only xtreg, fe is supported (re is unchecked)")
+            if "i" in options:
+                iv = self._var_tokens(str(options["i"]))
+                if len(iv) != 1:
+                    raise Unsupported("xtreg i() needs one variable")
+                panel_var = self._require_plain_var(iv[0])
+            elif self.panel_var:
+                panel_var = self.panel_var
+            else:
+                raise Unsupported("xtreg, fe needs xtset or i(panelvar)")
+            fe_vars = [panel_var]
+        if "offset" in options:
+            if family not in ("logit", "probit", "poisson"):
+                raise Unsupported("offset() only supported for logit/probit/poisson")
+            offset_py = f"np.log(({self._expr(str(options['offset']).strip())}))"
+        if "exposure" in options:
+            if family != "poisson":
+                raise Unsupported("exposure() only supported for poisson")
+            offset_py = f"np.log(({self._expr(str(options['exposure']).strip())}))"
+        mask = self._mask_code(qual)
+        self.last_specs = specs
+        self.last_fe_vars = fe_vars
+        kwargs = []
+        if fe_vars:
+            kwargs.append(f"fe_vars={fe_vars!r}")
+        if cluster_var:
+            kwargs.append(f"cluster_var={cluster_var!r}")
+        kwargs.append(f"vce={vce!r}")
+        if wpy:
+            kwargs.append(f"weights=({wpy})")
+            kwargs.append(f"weight_type={wtype!r}")
+        kwargs.append(f"add_const={add_const}")
+        if panel_var:
+            kwargs.append(f"panel_var={panel_var!r}")
+        kwargs.append(f"level={level!r}")
+        if offset_py:
+            kwargs.append(f"offset=({offset_py})")
+        if mask:
+            kwargs.append(f"sample_mask=({mask})")
+        call = f"_fit_model({depvar!r}, {specs!r}, family={family!r}, " + ", ".join(kwargs) + ")"
+        return wnotes + [f"_last = {call}", "_print_est(_last)"]
+
+    def cmd_regress(self, text, toks, stmt):
+        return self._estimation(text, toks, stmt, "ols")
+
+    def cmd_logit(self, text, toks, stmt):
+        return self._estimation(text, toks, stmt, "logit")
+
+    def cmd_probit(self, text, toks, stmt):
+        return self._estimation(text, toks, stmt, "probit")
+
+    def cmd_ologit(self, text, toks, stmt):
+        return self._estimation(text, toks, stmt, "ologit")
+
+    def cmd_poisson(self, text, toks, stmt):
+        return self._estimation(text, toks, stmt, "poisson")
+
+    def cmd_areg(self, text, toks, stmt):
+        return self._estimation(text, toks, stmt, "ols", fe_mode="absorb1")
+
+    def cmd_reghdfe(self, text, toks, stmt):
+        return self._estimation(text, toks, stmt, "ols", fe_mode="absorbN")
+
+    def cmd_xtreg(self, text, toks, stmt):
+        return self._estimation(text, toks, stmt, "ols", fe_mode="xtfe")
+
+    def cmd_xtset(self, text, toks, stmt):
+        body, options = self._body_and_options(text, toks)
+        if options:
+            raise Unsupported("xtset with options is not supported")
+        parts = self._var_tokens(body)
+        if not (1 <= len(parts) <= 2):
+            raise Unsupported("xtset needs panel [time] variables")
+        self.panel_var = self._require_plain_var(parts[0])
+        self.time_var = self._require_plain_var(parts[1]) if len(parts) == 2 else None
+        lines = [f"_panel_var = {self.panel_var!r}"]
+        if self.time_var:
+            lines.append(f"_time_var = {self.time_var!r}")
+        return lines
+
+    def cmd_predict(self, text, toks, stmt):
+        body, options = self._body_and_options(text, toks)
+        self._check_options(options, {"xb", "pr", "probability", "residuals", "mu", "score", "outcome", "default", "stdp", "se", "n", "at", "replace"})
+        if "score" in options or "stdp" in options or "se" in options or "at" in options:
+            raise Unsupported("predict score/stdp/se/at are not supported")
+        qual = self._split_qualifiers(body)
+        newvar = self._require_plain_var(qual["main"].strip())
+        kind = "default"
+        seen = [k for k in ("xb", "pr", "probability", "residuals", "mu") if k in options]
+        if len(seen) > 1:
+            raise Unsupported("predict with multiple statistics is not supported")
+        if seen:
+            kind = {"pr": "pr", "probability": "pr"}.get(seen[0], seen[0])
+        outcome = None
+        if "outcome" in options:
+            outcome = str(options["outcome"]).strip()
+            if "__S" in outcome or not re.fullmatch(r"-?\d+", outcome):
+                raise Unsupported("predict outcome() must be a literal category number")
+            kind = "pr"
+        mask = self._mask_code(qual)
+        oc_arg = f", outcome={outcome}" if outcome else ""
+        code = f"_predict(_last, kind={kind!r}{oc_arg})"
+        if mask:
+            return [f"_gen_assign({newvar!r}, ({code}).where({mask}))" if False else f"_gen_assign({newvar!r}, ({code}), {mask})"]
+        return [f"_gen_assign({newvar!r}, ({code}))"]
+
+    def cmd_margins(self, text, toks, stmt):
+        body, options = self._body_and_options(text, toks)
+        self._check_options(options, {"dydx", "at", "post", "predict", "over", "subpop", "vce", "nose", "mcompare"})
+        if "over" in options or "subpop" in options or "post" in options or "predict" in options:
+            raise Unsupported("margins over()/subpop/post/predict() are not supported (basic margins only)")
+        if self.last_fe_vars:
+            raise Unsupported("margins after FE models (areg/reghdfe/xtreg) is not supported")
+        qual = self._split_qualifiers(body)
+        tokens = self._var_tokens(qual["main"]) if qual["main"] else []
+        mode = "auto"
+        var = None
+        if "at" in options:
+            if tokens:
+                raise Unsupported("margins with a variable and at() together is not supported")
+            arg = str(options["at"]).strip()
+            m = re.fullmatch(r"([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?:\((.*)\)|(.+))", arg, re.DOTALL)
+            if not m:
+                raise Unsupported("margins at() must be a single var=(values) assignment")
+            at_var = m.group(1)
+            vals_raw = (m.group(2) or m.group(3) or "").strip()
+            if "=" in vals_raw:
+                raise Unsupported("margins at() with multiple variables is not supported")
+            values = [self._scalar_literal(tok) for tok in self._var_tokens(vals_raw)]
+            if not values:
+                raise Unsupported("margins at() needs values")
+            self._require_plain_var(at_var)
+            mask_at = self._mask_code(qual)
+            return [
+                f"_samp = _margins_sample(_last, {mask_at})",
+                f"_print_margins_at(_last, {at_var!r}, {values!r}, _samp)",
+            ]
+        if "dydx" in options:
+            dv = self._var_tokens(str(options["dydx"]))
+            if len(dv) != 1:
+                raise Unsupported("margins dydx() with multiple variables is not supported")
+            var = dv[0]
+            mode = "dydx"
+            if tokens:
+                raise Unsupported("margins with both a variable and dydx() is not supported")
+        elif len(tokens) == 1:
+            tok = tokens[0]
+            if tok.startswith("c."):
+                var = tok[2:]
+                mode = "dydx"
+            elif tok.startswith("i."):
+                var = tok[2:]
+                mode = "cat"
+            else:
+                var = tok
+                mode = "auto"
+        elif not tokens:
+            raise Unsupported("bare margins (overall mean) is not supported; use margins var or dydx()")
+        else:
+            raise Unsupported("margins with multiple variables is not supported")
+        self._require_plain_var(var)
+        mask = self._mask_code(qual)
+        return [
+            f"_samp = _margins_sample(_last, {mask})",
+            f"_print_margins_auto(_last, {var!r}, _samp, mode={mode!r})",
+        ]
+
+    def _parse_linear_combo(self, expr_text: str):
+        """Parse `a + 2*b - c` style test lhs -> {name: coef}."""
+        text = expr_text.strip()
+        # tokenize into signed terms
+        toks = lex_statement(text)
+        items: list[str] = []
+        cur = None
+        for t in toks:
+            if t.value in ("+", "-") and t.depth == 0:
+                if cur is not None:
+                    items.append(cur)
+                cur = t.value
+            elif t.value == "*":
+                if cur is not None:
+                    cur += "*"
+            else:
+                cur = (cur or "+") + text[t.start : t.end] if cur else text[t.start : t.end]
+                if t.value == "*":
+                    cur += "*"
+        if cur:
+            items.append(cur)
+        coefmap: dict[str, float] = {}
+        for item in items:
+            sign = 1.0
+            body = item.strip()
+            if body.startswith("+"):
+                body = body[1:].strip()
+            elif body.startswith("-"):
+                sign = -1.0
+                body = body[1:].strip()
+            if "*" in body:
+                a, b = [p.strip() for p in body.split("*", 1)]
+                if re.fullmatch(r"-?[\d.]+", a):
+                    coef, name = float(a), b
+                elif re.fullmatch(r"-?[\d.]+", b):
+                    coef, name = float(b), a
+                else:
+                    raise Unsupported(f"test term {item!r} is not linear")
+            else:
+                coef, name = 1.0, body
+            name = name.strip()
+            if not name:
+                continue
+            coefmap[name] = coefmap.get(name, 0.0) + sign * coef
+        return coefmap
+
+    def cmd_test(self, text, toks, stmt):
+        rest = text[toks[0].end :].strip()
+        if re.search(r",\s*(eq|equal)\s*\(", rest):
+            raise Unsupported("test with eq() is not supported")
+        # segments: paren groups and bare chunks
+        segments: list[str] = []
+        i = 0
+        buf = ""
+        while i < len(rest):
+            if rest[i] == "(":
+                depth = 1
+                j = i + 1
+                while j < len(rest) and depth:
+                    if rest[j] == "(":
+                        depth += 1
+                    elif rest[j] == ")":
+                        depth -= 1
+                    j += 1
+                if buf.strip():
+                    segments.append(buf.strip())
+                    buf = ""
+                segments.append(rest[i + 1 : j - 1])
+                i = j
+                continue
+            if rest[i] == ",":
+                i += 1
+                continue
+            buf += rest[i]
+            i += 1
+        if buf.strip():
+            segments.append(buf.strip())
+        constraints = []
+        for seg in segments:
+            if "=" not in seg:
+                # bare varlist: each coef = 0
+                for nm in self._var_tokens(seg):
+                    constraints.append(({nm: 1.0}, 0.0))
+                continue
+            lhs, rhs = seg.split("=", 1)
+            coefmap = self._parse_linear_combo(lhs)
+            rhs = rhs.strip()
+            if re.fullmatch(r"-?[\d.]+", rhs):
+                val = float(rhs)
+            else:
+                for nm, cf in self._parse_linear_combo(rhs).items():
+                    coefmap[nm] = coefmap.get(nm, 0.0) - cf
+                val = 0.0
+            constraints.append((coefmap, val))
+        if not constraints:
+            raise Unsupported("test needs constraints")
+        return [f"_wald_test(_last, {constraints!r})"]
+
+    def cmd_testparm(self, text, toks, stmt):
+        body, options = self._body_and_options(text, toks)
+        self._check_options(options, {"eq", "equal"})
+        terms = self._var_tokens(body)
+        if not terms:
+            raise Unsupported("testparm needs variables")
+        return [f"_wald_varlist(_last, {terms!r})"]
+
+    # -- estimates / tables -------------------------------------------------------
+
+    def cmd_estimates(self, text, toks, stmt):
+        body, options = self._body_and_options(text, toks)
+        words = body.strip().split(None, 1)
+        if not words:
+            raise Unsupported("estimates without subcommand")
+        sub = words[0].lower()
+        rest = words[1] if len(words) > 1 else ""
+        if sub == "store":
+            names = self._var_tokens(rest)
+            if len(names) != 1:
+                raise Unsupported("estimates store needs one name")
+            name = self._require_plain_var(names[0])
+            if name not in self.stored_estimates:
+                self.stored_estimates.append(name)
+            return [f"_estimates[{name!r}] = _last"]
+        if sub == "restore":
+            names = self._var_tokens(rest)
+            if names:
+                name = self._require_plain_var(names[0])
+                return [f"_last = _estimates[{name!r}]", "_e = _e_from(_last)"]
+            return ["_last = list(_estimates.values())[-1]", "_e = _e_from(_last)"]
+        if sub == "clear":
+            self.stored_estimates.clear()
+            return ["_estimates.clear()", "_last = None", "_e = {}"]
+        if sub == "drop":
+            lines = []
+            for nm in self._var_tokens(rest):
+                self._require_plain_var(nm)
+                if nm in self.stored_estimates:
+                    self.stored_estimates.remove(nm)
+                lines.append(f"_estimates.pop({nm!r}, None)")
+            return lines
+        raise Unsupported(f"estimates {sub} is not supported")
+
+    def cmd_est(self, text, toks, stmt):
+        # `est clear` / `est store` abbreviations landing here
+        body_toks = lex_statement(text[toks[0].end :]) if len(toks) > 1 else []
+        if body_toks and body_toks[0].value.lower() in ("clear", "store", "restore", "drop"):
+            # rewrite command word and redispatch
+            rest = text[toks[0].end :]
+            new_text = "estimates" + rest
+            new_toks = lex_statement(new_text)
+            return self.cmd_estimates(new_text, new_toks, stmt)
+        raise Unsupported("only `est clear/store/restore/drop` abbreviations are supported")
+
+    def cmd_eststo(self, text, toks, stmt):
+        rest = text[toks[0].end :].strip()
+        if rest == "clear":
+            self.stored_estimates.clear()
+            return ["_estimates.clear()"]
+        # name is token before first ':'
+        colon = rest.find(":")
+        if colon < 0:
+            raise Unsupported("eststo needs `eststo name: command`")
+        name_part = rest[:colon].strip()
+        inner_text = rest[colon + 1 :].strip()
+        if name_part:
+            name = self._require_plain_var(name_part.split()[0])
+        else:
+            self._est_counter += 1
+            name = f"est{self._est_counter}"
+        lines, had_bad = self._translate_text(inner_text, stmt.lineno)
+        if had_bad:
+            return lines + [f"# note: estimate {name} was not stored (previous command unverified)"]
+        if name not in self.stored_estimates:
+            self.stored_estimates.append(name)
+        return lines + [f"_estimates[{name!r}] = _last"]
+
+    def _fmt_from_esttab(self, arg) -> str:
+        if arg is True:
+            return "%.4g"
+        s = str(arg).strip().strip('"')
+        m = re.fullmatch(r"%[-+ 0#]*(\d*)\.?(\d*)f", s)
+        if m:
+            dec = m.group(2) or "0"
+            return f"%.{dec}f"
+        m = re.fullmatch(r"%[-+ 0#]*(\d*)g", s)
+        if m and m.group(1):
+            return f"%.{m.group(1)}g"
+        if re.fullmatch(r"\d+", s):
+            return f"%.{int(s)}f"
+        return "%.4g"
+
+    def _esttab_impl(self, text, toks, stmt, default_se: bool, default_append: bool):
+        body, options = self._body_and_options(text, toks)
+        ignore_display = {
+            "label", "booktabs", "title", "collabels", "nomtitle", "nonumber", "not",
+            "noobs", "nonotes", "nodepvars", "nobaselevels", "baselevels", "eqlabels",
+            "compress", "varlabels", "rename", "mgroups", "postfoot", "prehead",
+            "posthead", "prefix", "suffix", "addnotes", "style", "replace", "bse",
+            "nonote", "note", "unstack", "depvar", "varwidth", "nolines", "lines",
+            "cons", "noconstant", "alignment", "wrap", "level", "nogaps", "star", "keep",
+            "order", "drop", "b", "se", "coef", "scalars", "mtitles", "append",
+            "dec", "starlevels", "ctitles", "subtitles", "indicate", "stats", "refcat",
+            "addtext", "excel", "csv", "plain", "text", "singlerow", "width",
+        }
+        # keep/order/drop etc are handled below; anything else is rejected
+        handled = {"keep", "order", "drop", "b", "se", "coef", "scalars", "scalar", "mtitles", "append", "dec", "star", "starlevels", "noconstant", "excel", "csv", "plain", "text", "bse", "addtext", "style", "replace"}
+        for name in options:
+            if name in handled or name in ignore_display:
+                continue
+            raise Unsupported(f"esttab/outreg2 option {name}() is not supported")
+        if options.get("excel") is True or str(options.get("style", "")).lower() in ("html", "rtf", "smcl", "markdown"):
+            raise Unsupported("esttab excel/html/rtf styles are not supported")
+        # parse names and using from body
+        btoks = lex_statement(body)
+        names: list[str] = []
+        path_py = "None"
+        using_idx = None
+        for i, t in enumerate(btoks):
+            if t.depth == 0 and t.type == "NAME" and t.value == "using":
+                using_idx = i
+                break
+        namepart = body[: btoks[using_idx].start] if using_idx is not None else body
+        if namepart.strip():
+            names = self._var_tokens(namepart)
+            for nm in names:
+                if nm in self.sentinels:
+                    raise Unsupported("esttab with a dynamic model name is not supported")
+                if not VAR_RE.match(nm):
+                    raise Unsupported(f"bad esttab model name {nm!r}")
+        if using_idx is not None:
+            path_py = self._path_py(body[btoks[using_idx].end :])
+        if names:
+            names_py = repr(names)
+        elif self.stored_estimates:
+            names_py = repr(list(self.stored_estimates))
+        else:
+            names_py = "list(_estimates.keys())"
+        opts: dict = {}
+        if "keep" in options:
+            opts["keep"] = self._var_tokens(str(options["keep"]), expand_wildcards=False)
+        if "drop" in options and "keep" not in options:
+            drop_pats = self._var_tokens(str(options["drop"]), expand_wildcards=False)
+            opts["keep"] = ["*"]
+            opts["drop"] = drop_pats
+        if "b" in options:
+            opts["b_fmt"] = self._fmt_from_esttab(options["b"])
+        if "dec" in options:
+            try:
+                opts["b_fmt"] = f"%.{int(str(options['dec']).strip())}f"
+            except ValueError:
+                raise Unsupported("dec() must be a number")
+            opts.setdefault("se_fmt", opts["b_fmt"])
+        if "se" in options:
+            opts["se"] = True
+            if isinstance(options["se"], str):
+                opts["se_fmt"] = self._fmt_from_esttab(options["se"])
+        elif "bse" in options or default_se:
+            opts["se"] = True
+        if "coef" in options and "se" not in options and "bse" not in options:
+            opts["se"] = False
+        if "noconstant" in options:
+            opts["noconstant"] = True
+        # star levels
+        star_raw = options.get("star", options.get("starlevels"))
+        if star_raw is not None and star_raw is not True:
+            parts = self._split_ws_top(str(star_raw))
+            stars = []
+            i = 0
+            while i + 1 < len(parts) + 1 and i < len(parts):
+                if i + 1 >= len(parts):
+                    break
+                sym, thr = parts[i], parts[i + 1]
+                try:
+                    stars.append((sym.strip('"'), float(thr)))
+                except ValueError:
+                    raise Unsupported("star levels must be symbol/threshold pairs")
+                i += 2
+            opts["star"] = stars
+        if "scalars" in options or "scalar" in options:
+            entries = []
+            for tok in self._split_ws_top(str(options.get("scalars", options.get("scalar")))):
+                ctoks = lex_statement(tok)
+                if len(ctoks) == 1 and ctoks[0].type == "STRING":
+                    content = self._decode_stata_string(ctoks[0].value)
+                    words = content.split()
+                    key = words[0] if words else content
+                    label = " ".join(words[1:]) if len(words) > 1 else key
+                    entries.append((label, key))
+                else:
+                    entries.append((tok, tok))
+            opts["scalars"] = entries
+        if "mtitles" in options:
+            titles = []
+            for tok in self._split_ws_top(str(options["mtitles"])):
+                ctoks = lex_statement(tok)
+                if len(ctoks) == 1 and ctoks[0].type == "STRING":
+                    titles.append(self._decode_stata_string(ctoks[0].value))
+                else:
+                    titles.append(tok)
+            opts["mtitles"] = titles
+        style = str(options.get("style", "")).lower()
+        if style in ("tex", "csv"):
+            opts["style"] = style
+        elif "csv" in options:
+            opts["style"] = "csv"
+        if "append" in options or (default_append and "replace" not in options):
+            opts["append"] = True
+        return [f"_esttab(_estimates, {names_py}, {path_py}, {opts!r})"]
+
+    def cmd_esttab(self, text, toks, stmt):
+        return self._esttab_impl(text, toks, stmt, default_se=True, default_append=False)
+
+    def cmd_estout(self, text, toks, stmt):
+        return self._esttab_impl(text, toks, stmt, default_se=True, default_append=False)
+
+    def cmd_outreg2(self, text, toks, stmt):
+        return self._esttab_impl(text, toks, stmt, default_se=False, default_append=True)
+
+    def cmd_estpost(self, text, toks, stmt):
+        raise Unsupported("estpost is not supported yet (see roadmap)")
+
+    # -- do / run inclusion ---------------------------------------------------------
+
+    def _do_include(self, text, toks, stmt):
+        body, options = self._body_and_options(text, toks)
+        filepart = body.strip()
+        ftoks = lex_statement(filepart)
+        if ftoks and ftoks[0].type == "NAME" and ftoks[0].value == "using":
+            filepart = filepart[ftoks[0].end :].strip()
+        # filename must be static text
+        if "__S" in filepart:
+            # dynamic filename: cannot inline statically
+            raise Unsupported("do/run with a dynamic filename cannot be inlined")
+        path_str = None
+        toks2 = lex_statement(filepart)
+        if len(toks2) == 1 and toks2[0].type == "STRING":
+            path_str = self._decode_stata_string(toks2[0].value)
+        else:
+            path_str = filepart.strip()
+        candidates = [self.source_dir / path_str, Path(path_str)]
+        found = next((c for c in candidates if c.is_file()), None)
+        if found is None:
+            raise Unsupported(f"do/run file {path_str!r} not found relative to {self.source_dir}")
+        sub_text = found.read_text(encoding="utf-8", errors="replace")
+        sub_stmts = split_do_file(sub_text)
+        lines, _ = self._stmts_raw(sub_stmts)
+        return [f"# --- included from {found} (do/run) ---"] + lines
+
+    def cmd_do(self, text, toks, stmt):
+        return self._do_include(text, toks, stmt)
+
+    def cmd_run(self, text, toks, stmt):
+        return self._do_include(text, toks, stmt)
+
+    # -- misc ------------------------------------------------------------------------
+
+    def cmd_version(self, text, toks, stmt):
+        return [f"# version (no-op): {text.strip()}"]
+
+    def cmd_cls(self, text, toks, stmt):
+        return ["# cls (no-op)"]
+
+    def cmd_exit(self, text, toks, stmt):
+        body, options = self._body_and_options(text, toks)
+        if body.strip() or options:
+            raise Unsupported("exit with arguments is not supported")
+        return ["raise SystemExit(0)"]
+
+    def cmd_end(self, text, toks, stmt):
+        return ["# end (no-op outside program definitions)"]
+
+    def cmd_foreach(self, text, toks, stmt):
+        raise Unsupported("foreach without a { } block is not supported")
+
+    def cmd_forvalues(self, text, toks, stmt):
+        raise Unsupported("forvalues without a { } block is not supported")
+
+    def cmd_while(self, text, toks, stmt):
+        raise Unsupported("while loops are not supported (see roadmap)")
+
+    def cmd_program(self, text, toks, stmt):
+        raise Unsupported("program commands are not supported (see roadmap)")
+
+    def cmd_capture(self, text, toks, stmt):
+        raise Unsupported("bare capture without a command is not supported")
+
+    def cmd_quietly(self, text, toks, stmt):
+        raise Unsupported("bare quietly without a command is not supported")
+
+
+def t_depth_is(tok: Tok, depth: int) -> bool:
+    return tok.depth == depth
+
+
+def translate_text(text: str, source_name: str = "<memory>", llm_hook=None, source_dir=None) -> TranslationResult:
+    translator = Translator(llm_hook=llm_hook, source_dir=source_dir)
+    return translator.translate(text, source_name)
+
+
+def translate_file(path, llm_hook=None) -> TranslationResult:
+    p = Path(path)
+    text = p.read_text(encoding="utf-8", errors="replace")
+    return translate_text(text, source_name=str(p), llm_hook=llm_hook, source_dir=p.parent)

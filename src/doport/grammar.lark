@@ -1,0 +1,71 @@
+// doport grammar (Lark).
+//
+// Two entry points are used:
+//   * `expr`      -- full Stata expression grammar with operator precedence.
+//                    Used for gen/replace RHS, if/in conditions, weights,
+//                    display arguments, test constraints, loop bounds, ...
+//   * `statement` -- statement skeleton: command word plus arguments made of
+//                    tokens and balanced () / [] groups. Command-specific
+//                    argument interpretation happens in translator.py over
+//                    the resulting Lark tree / token stream, because Stata
+//                    command syntax is irregular (varlists, eqlists, (mean)
+//                    groups, numlists, ...). Expressions inside arguments
+//                    are re-parsed with the `expr` entry point.
+
+start: statement+
+
+statement: COMMAND chunk*
+chunk: group
+     | token
+group: "(" chunk* ")"
+     | "[" chunk* "]"
+token: NAME
+     | FACTORNAME
+     | LEVELNAME
+     | NUMBER
+     | STRING
+     | MACRO
+     | GLOBALM
+     | MISSING
+     | "," | "=" | ":" | "/" | "##" | "#"
+     | "==" | "!=" | ">=" | "<=" | ">" | "<"
+     | "+" | "-" | "*" | "^" | "**" | "&" | "|" | "!" | "~" | "."
+     | "%" | "\\" | "@" | ";" | "{" | "}" | "'"
+
+COMMAND: /[A-Za-z_][A-Za-z0-9_]*/
+NAME.2: /[A-Za-z_][A-Za-z0-9_]*/
+NUMBER.2: /(\d+\.\d*|\d+|\.\d+)([eE][+-]?\d+)?/
+MISSING.3: /\.(?![0-9A-Za-z])[a-z]?/ | /\.[a-z](?![A-Za-z0-9_])/
+STRING.3: /"(?:[^"\\]|\\.)*"/ | /`"(?:[^"])*"'/
+MACRO.3: /`[^']*'/
+GLOBALM.3: /\$\{[^}]*\}/ | /\$[A-Za-z_][A-Za-z0-9_]*/
+FACTORNAME.3: /(ib\d+|bn\d*|i\d*|b\d*|o|c)\.[A-Za-z_][A-Za-z0-9_]*/
+LEVELNAME.3: /\d+\.[A-Za-z_][A-Za-z0-9_]*/
+
+%ignore /[ \t\r]+/
+%ignore /\n[ \t]*/
+
+// ---- expressions -------------------------------------------------------
+
+expr: or_expr
+
+or_expr: and_expr ("|" and_expr)*
+and_expr: cmp_expr ("&" cmp_expr)*
+cmp_expr: add_expr (CMP_OP add_expr)*
+CMP_OP: "==" | "!=" | ">=" | "<=" | ">" | "<"
+add_expr: mul_expr (("+" | "-") mul_expr)*
+mul_expr: pow_expr (("*" | "/") pow_expr)*
+pow_expr: unary (("^" | "**") pow_expr)?
+unary: ("-" | "!" | "~" | "+") unary
+     | atom
+atom: NUMBER
+    | MISSING
+    | STRING
+    | MACRO
+    | GLOBALM
+    | func_call
+    | NAME
+    | "(" expr ")"
+func_call: NAME "(" [expr ("," expr)*] ")"
+
+%ignore /[ \t\r\n]+/

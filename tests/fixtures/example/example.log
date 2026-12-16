@@ -1,0 +1,38 @@
+opened on:  1 Jan 2026, 00:00:00
+. do example.do
+
+. clear all
+
+. import delimited "data.csv", clear varnames(1)
+
+. summarize y x
+y 40 13.5415 5.7245 3.1810 23.7900
+x 40 5.4918 2.6840 1.0030 9.9190
+
+. reg y x i.g, robust
+
+Regression with robust standard errors          Number of obs =     40
+                                                 F(2, 37) =    2945.3913
+                                                 Prob > F =    0.0000
+                                                 R-squared =    0.9943
+                                                      Coef.   Std. Err.      t    P>|t|     [95% Conf. Interval]
+x 2.0320 0.0277 73.4813 0.0000 1.9760 2.0880
+1.g 2.9492 0.1399 21.0805 0.0000 2.6657 3.2327
+_cons 0.9074 0.1882 4.8214 0.0000 0.5261 1.2888
+
+. tabulate g
+      g |      Freq.     Percent        Cum.
+--------+-----------------------------------
+      0 |         20       50.00       50.00
+      1 |         20       50.00      100.00
+--------+-----------------------------------
+    Total |         40      100.00      100.00
+
+. count
+        40
+
+. display "groups" 2
+groups 2
+
+. log close
+closed on:  1 Jan 2026, 00:01:00
