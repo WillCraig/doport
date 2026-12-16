@@ -2888,6 +2888,11 @@ class Translator:
                 return [f"{fn}({mname!r}, {rhs!r})"]
         if low == "list" or low.startswith("list "):
             nm = rest[4:].strip()
+            msrc = re.fullmatch(r"([er])\((b|V)\)", nm, re.I)
+            if msrc:
+                sletter, skey = msrc.group(1).lower(), msrc.group(2)
+                py = f"_e_matrix({skey!r})" if sletter == "e" else f"_r.get({skey!r})"
+                return [f"_mat_list_src({py}, {nm!r})"]
             if not VAR_RE.match(nm) or "__S" in nm:
                 raise Unsupported("mat list needs a plain matrix name")
             return [f"_mat_list({nm!r})"]
@@ -3959,13 +3964,21 @@ class Translator:
                     constraints.append(({nm: 1.0}, 0.0))
                 continue
             lhs, rhs = seg.split("=", 1)
-            coefmap = self._parse_linear_combo(lhs)
+            coefmap = {}
+            for nm, cf in self._parse_linear_combo(lhs).items():
+                key = self._lincom_coef_name(nm)
+                if key is None:
+                    raise Unsupported(f"test term {nm!r} is not a coefficient reference")
+                coefmap[key] = coefmap.get(key, 0.0) + cf
             rhs = rhs.strip()
             if re.fullmatch(r"-?[\d.]+", rhs):
                 val = float(rhs)
             else:
                 for nm, cf in self._parse_linear_combo(rhs).items():
-                    coefmap[nm] = coefmap.get(nm, 0.0) - cf
+                    key = self._lincom_coef_name(nm)
+                    if key is None:
+                        raise Unsupported(f"test term {nm!r} is not a coefficient reference")
+                    coefmap[key] = coefmap.get(key, 0.0) - cf
                 val = 0.0
             constraints.append((coefmap, val))
         if not constraints:
@@ -4031,6 +4044,213 @@ class Translator:
             raise Unsupported("lincom needs a linear combination of coefficients")
         transform = "or" if "or" in options else ("irr" if "irr" in options else None)
         return [f"_lincom(_last, {coefmap!r}, {transform!r}, level={level!r}, df={df_opt!r})"]
+
+    _NLCOM_FUNCS = {
+        "exp": "np.exp",
+        "ln": "np.log",
+        "log": "np.log",
+        "log10": "np.log10",
+        "sqrt": "np.sqrt",
+        "abs": "abs",
+        "normal": "_stats.norm.cdf",
+        "invnormal": "_stats.norm.ppf",
+        "min": "min",
+        "max": "max",
+    }
+
+    def _nlcom_expr_py(self, expr):
+        """Translate an nlcom expression to a Python lambda body over _B."""
+        s = expr
+        toks = []
+        i = 0
+        while i < len(s):
+            ch = s[i]
+            if ch.isspace():
+                i += 1
+                continue
+            if ch.isdigit() or (ch == "." and i + 1 < len(s) and s[i + 1].isdigit()):
+                m = re.match(r"\d+\.?\d*(?:[eE][+-]?\d+)?|\.\d+(?:[eE][+-]?\d+)?", s[i:])
+                toks.append(("num", m.group(0)))
+                i += m.end()
+                continue
+            m = re.match(r"[A-Za-z_][A-Za-z0-9_]*", s[i:])
+            if m:
+                name = m.group(0)
+                j = i + m.end()
+                k = j
+                while k < len(s) and s[k].isspace():
+                    k += 1
+                if name in ("_b", "coef") and k < len(s) and s[k] == "[":
+                    end = s.find("]", k)
+                    if end < 0:
+                        raise Unsupported("nlcom expression: unbalanced []")
+                    coef = s[k + 1 : end].strip()
+                    if not re.fullmatch(r"[A-Za-z0-9_.#]+", coef):
+                        raise Unsupported("nlcom multi-equation _b[eq:coef] is not supported")
+                    toks.append(("coef", coef))
+                    i = end + 1
+                    continue
+                toks.append(("name", name))
+                i = j
+                continue
+            if ch in "+-*/^(),":
+                toks.append((ch, ch))
+                i += 1
+                continue
+            raise Unsupported(f"nlcom expression: unexpected character {ch!r}")
+        pos = [0]
+
+        def peek():
+            return toks[pos[0]][0] if pos[0] < len(toks) else None
+
+        def advance():
+            tok = toks[pos[0]]
+            pos[0] += 1
+            return tok
+
+        def parse_expr():
+            v = parse_term()
+            while peek() in ("+", "-"):
+                op = advance()[0]
+                v = f"({v} {op} {parse_term()})"
+            return v
+
+        def parse_term():
+            v = parse_factor()
+            while peek() in ("*", "/"):
+                op = advance()[0]
+                v = f"({v} {op} {parse_factor()})"
+            return v
+
+        def parse_factor():
+            if peek() == "-":
+                advance()
+                return f"(-{parse_factor()})"
+            if peek() == "+":
+                advance()
+                return parse_factor()
+            return parse_power()
+
+        def parse_power():
+            v = parse_atom()
+            if peek() == "^":
+                advance()
+                v = f"({v} ** {parse_factor()})"
+            return v
+
+        def parse_atom():
+            if pos[0] >= len(toks):
+                raise Unsupported("nlcom expression: unexpected end")
+            kind, val = advance()
+            if kind == "num":
+                return repr(float(val))
+            if kind == "coef":
+                return f"_B[{val!r}]"
+            if kind == "(":
+                v = parse_expr()
+                if peek() != ")":
+                    raise Unsupported("nlcom expression: unbalanced ()")
+                advance()
+                return v
+            if kind == "name":
+                if val not in self._NLCOM_FUNCS:
+                    raise Unsupported(f"nlcom function {val}() is not supported")
+                if peek() != "(":
+                    raise Unsupported(f"nlcom term {val!r} is not a _b[...] reference or function")
+                advance()
+                args = []
+                if peek() != ")":
+                    args.append(parse_expr())
+                    while peek() == ",":
+                        advance()
+                        args.append(parse_expr())
+                if peek() != ")":
+                    raise Unsupported("nlcom expression: unbalanced ()")
+                advance()
+                if not args:
+                    raise Unsupported(f"nlcom function {val}() needs an argument")
+                return f"{self._NLCOM_FUNCS[val]}({', '.join(args)})"
+            raise Unsupported(f"nlcom expression: unexpected token {val!r}")
+
+        py = parse_expr()
+        if pos[0] != len(toks):
+            raise Unsupported("nlcom expression: trailing tokens")
+        return py
+
+    def _nlcom_split(self, body):
+        body = body.strip()
+        items = []
+        if body.startswith("("):
+            rest = body
+            while rest.startswith("("):
+                depth = 0
+                cut = None
+                for idx, ch in enumerate(rest):
+                    if ch == "(":
+                        depth += 1
+                    elif ch == ")":
+                        depth -= 1
+                        if depth == 0:
+                            cut = idx
+                            break
+                if cut is None:
+                    raise Unsupported("nlcom expression parentheses are unbalanced")
+                items.append(rest[1:cut])
+                rest = rest[cut + 1 :].strip()
+            if rest:
+                raise Unsupported("nlcom: malformed expression list")
+        else:
+            items = [body]
+        out = []
+        for it in items:
+            it = it.strip()
+            m = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\s*:(.*)$", it, re.S)
+            if m:
+                out.append((m.group(1), m.group(2).strip()))
+            else:
+                out.append((None, it))
+        return out
+
+    def cmd_nlcom(self, text, toks, stmt):
+        if self._last_family == "mlogit":
+            raise Unsupported("nlcom after mlogit is not supported")
+        body, options = self._body_and_options(text, toks)
+        level = 95.0
+        if "level" in options:
+            try:
+                level = float(str(options["level"]).strip())
+            except Exception:
+                raise Unsupported("nlcom level() needs a number")
+            if not 0.0 < level < 100.0:
+                raise Unsupported("nlcom level() must be in (0, 100)")
+        df_opt = None
+        if "df" in options:
+            try:
+                df_opt = float(str(options["df"]).strip())
+            except Exception:
+                raise Unsupported("nlcom df() needs a number")
+        body = body.strip()
+        if not body:
+            self._check_options(options, {"level", "eform", "noheader"})
+            if self._last_family != "nlcom":
+                raise Unsupported("nlcom without arguments requires a preceding nlcom, post")
+            eform_py = repr("eform" in options) if "eform" in options else "None"
+            return [
+                f"_print_nlcom(_last, level={level!r}, eform={eform_py},"
+                f" noheader={'noheader' in options!r}, header_labels=False)"
+            ]
+        self._check_options(options, {"level", "post", "eform", "df", "iterate", "noheader"})
+        specs = []
+        for n, (nm, txt) in enumerate(self._nlcom_split(body), start=1):
+            py = self._nlcom_expr_py(txt)
+            specs.append(f"({(nm or f'_nl_{n}')!r}, {txt!r}, (lambda _B: {py}))")
+        if "post" in options:
+            self._last_family = "nlcom"
+        return [
+            f"_nlcom([{', '.join(specs)}], level={level!r}, df={df_opt!r},"
+            f" eform={'eform' in options!r}, post={'post' in options!r},"
+            f" noheader={'noheader' in options!r})"
+        ]
 
     # -- estimates / tables -------------------------------------------------------
 
