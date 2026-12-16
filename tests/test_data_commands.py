@@ -223,3 +223,26 @@ def test_wildcard_varlist_from_known_columns(tmp_path):
     df = ns["df"]
     assert list(df["x1_dbl"]) == [2.0, 4, 6, 8, 10, 12, 14, 16]
     assert list(df["x2_dbl"]) == [4.0] * 8
+
+
+def test_list_basic_if_sepby(tmp_path):
+    frame = pd.DataFrame(
+        {
+            "g": [1, 1, 2, 2],
+            "x": [10.0, 20.0, 30.0, float("nan")],
+            "s": ["a", "b", "c", "d"],
+        }
+    )
+    ns, out, res = exec_do(
+        tmp_path,
+        'use "in.dta", clear\nlist g x s, sepby(g)\nlist x if g == 2\n',
+        dataframes={"in.dta": frame},
+    )
+    assert res.unverified_count == 0
+    lines = out.splitlines()
+    assert lines[0] == "g x s"
+    assert "1 10 a" in lines or any(line.startswith("1 10") for line in lines)
+    # sepby inserts a blank line between groups
+    assert "" in lines
+    # if-qualified list shows only group 2 values (30 and missing)
+    assert "30" in out

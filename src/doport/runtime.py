@@ -786,7 +786,62 @@ def _decode_series(s, mapping=None):
     return s.map(_one)
 
 
-def _merge_stata(left, right, on, mtype):
+def _merge_mm_pairs(left, right, on, overlap):
+    """Stata m:m matching: within each key group, observations are paired
+    positionally (first with first, second with second, ...); the last
+    observation of the shorter side is recycled for the remainder."""
+    sentinel = object()
+    l = left.reset_index(drop=True)
+    r = right.reset_index(drop=True)
+
+    def _keys(df):
+        cols = []
+        for c in on:
+            s = df[c].astype(object)
+            cols.append(s.where(s.notna(), sentinel))
+        if len(cols) == 1:
+            return list(cols[0])
+        return list(zip(*cols))
+
+    lgroups = {}
+    for i, k in enumerate(_keys(l)):
+        lgroups.setdefault(k, []).append(i)
+    rgroups = {}
+    for j, k in enumerate(_keys(r)):
+        rgroups.setdefault(k, []).append(j)
+    pair_l = []
+    pair_r = []
+    for k, lidx in lgroups.items():
+        ridx = rgroups.get(k)
+        if ridx is None:
+            pair_l.extend(lidx)
+            pair_r.extend([None] * len(lidx))
+        else:
+            for t in range(max(len(lidx), len(ridx))):
+                pair_l.append(lidx[min(t, len(lidx) - 1)])
+                pair_r.append(ridx[min(t, len(ridx) - 1)])
+    for k, ridx in rgroups.items():
+        if k not in lgroups:
+            pair_l.extend([None] * len(ridx))
+            pair_r.extend(ridx)
+    lpart = l.reindex(pd.Index(pair_l)).reset_index(drop=True)
+    rpart = r.reindex(pd.Index(pair_r)).reset_index(drop=True)
+    for c in overlap:
+        lpart = lpart.rename(columns={c: c + "_m"})
+        rpart = rpart.rename(columns={c: c + "_u"})
+    rpart = rpart.drop(columns=[c for c in on if c in rpart.columns])
+    merged = pd.concat([lpart, rpart], axis=1)
+    ind = pd.Series(
+        [
+            "both" if (a is not None and b is not None) else ("left_only" if b is None else "right_only")
+            for a, b in zip(pair_l, pair_r)
+        ],
+        index=merged.index,
+    )
+    return merged, ind
+
+
+def _merge_stata(left, right, on, mtype, update=False, replace=False):
     def _dup(df):
         keys = df[list(on)].copy()
         for c in keys.columns:
@@ -802,11 +857,37 @@ def _merge_stata(left, right, on, mtype):
     elif mtype in ("m:1", "m-1"):
         if _dup(right):
             raise ValueError("merge conflict: using record duplicates (m:1 requires using unique)")
-    overlap = (set(left.columns) & set(right.columns)) - set(on)
-    if overlap:
+    on = list(on)
+    overlap = [c for c in left.columns if c in right.columns and c not in on]
+    if overlap and not (update or replace):
         raise ValueError(f"merge conflict: variables {sorted(overlap)} appear in both datasets")
-    merged = pd.merge(left, right, on=list(on), how="outer", sort=False, indicator=True)
-    merged["_merge"] = merged["_merge"].map({"left_only": 1, "right_only": 2, "both": 3}).astype(int)
+    if mtype in ("m:m", "m-m"):
+        merged, ind = _merge_mm_pairs(left, right, on, overlap)
+    else:
+        merged = pd.merge(left, right, on=on, how="outer", sort=False, suffixes=("_m", "_u"), indicator=True)
+        ind = merged.pop("_merge")
+    code = np.where(ind.to_numpy() == "left_only", 1, np.where(ind.to_numpy() == "right_only", 2, 3))
+    if overlap and (update or replace):
+        both = (ind.to_numpy() == "both")
+        conflict_any = np.zeros(len(merged), dtype=bool)
+        updated_any = np.zeros(len(merged), dtype=bool)
+        for c in overlap:
+            mc = c + "_m"
+            uc = c + "_u"
+            mvals = merged[mc]
+            uvals = merged[uc]
+            mb = mvals.notna() & uvals.notna()
+            conflict_any |= both & (mb & (mvals != uvals)).to_numpy()
+            updated_any |= both & (mvals.isna() & uvals.notna()).to_numpy()
+            if replace:
+                merged[c] = uvals.where(uvals.notna(), mvals)
+            else:
+                merged[c] = mvals.where(mvals.notna(), uvals)
+            merged = merged.drop(columns=[mc, uc])
+        code = np.where(conflict_any, 5, np.where(updated_any, 4, code))
+    cols = list(left.columns) + [c for c in right.columns if c not in left.columns]
+    merged = merged[[c for c in cols if c in merged.columns]]
+    merged["_merge"] = code.astype(int)
     return merged.reset_index(drop=True)
 
 
@@ -991,6 +1072,38 @@ def _describe():
     print(f"{len(d.columns)} {_fmt_num(len(d))}")
     for c in d.columns:
         print(c)
+
+
+def _print_list(vars_, mask=None, sepby=None, header=True):
+    d = _df()
+    sub = d.loc[np.asarray(mask, dtype=bool)] if mask is not None else d
+    cols = list(sub.columns) if not vars_ else list(vars_)
+    if header:
+        print(" ".join(cols))
+    prev = None
+    first = True
+    for _, row in sub.iterrows():
+        if sepby is not None:
+            cur = row[sepby]
+            if not first:
+                try:
+                    same = bool((pd.isna(cur) and pd.isna(prev)) or (cur == prev))
+                except Exception:
+                    same = False
+                if not same:
+                    print()
+            prev = cur
+        first = False
+        vals = []
+        for v in cols:
+            x = row[v]
+            if isinstance(x, str):
+                vals.append(x)
+            elif pd.isna(x):
+                vals.append(".")
+            else:
+                vals.append(_fmt_num(x))
+        print(" ".join(vals))
 
 
 def _display(*args):
