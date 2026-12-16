@@ -1340,7 +1340,7 @@ def _fit_pyfixest(sub, yvar, X, names, fe_vars, cluster_var, vce, weights, wtype
     return params_s, bse_s, p_s, cov2, df_resid, fitted
 
 
-def _fit_model(yvar, specs, family="ols", fe_vars=(), cluster_var=None, vce="unadjusted", weights=None, weight_type=None, add_const=True, panel_var=None, level=95, offset=None, sample_mask=None):
+def _fit_model(yvar, specs, family="ols", fe_vars=(), cluster_var=None, vce="unadjusted", weights=None, weight_type=None, add_const=True, panel_var=None, level=95, offset=None, sample_mask=None, irr=False):
     d = _df()
     specs = list(specs)
     fe_vars = list(fe_vars)
@@ -1463,6 +1463,11 @@ def _fit_model(yvar, specs, family="ols", fe_vars=(), cluster_var=None, vce="una
         except Exception:
             r2 = None
         fitted = pd.Series(np.asarray(rres.predict(Xk.to_numpy(dtype=float))), index=sub.index)
+    elif family == "nbreg":
+        model = sm.NegativeBinomial(y.to_numpy(dtype=float), Xk.to_numpy(dtype=float), offset=off)
+        rres = _robust_discrete(model.fit(disp=0, maxiter=200), cluster_var, vce, sub)
+        r2 = float(rres.prsquared) if hasattr(rres, "prsquared") else None
+        fitted = pd.Series(np.asarray(rres.predict(Xk.to_numpy(dtype=float))), index=sub.index)
     elif family == "ologit":
         model = OrderedModel(y.to_numpy(dtype=float), Xk.to_numpy(dtype=float), distr="logit")
         rres = model.fit(method="bfgs", disp=0)
@@ -1476,6 +1481,8 @@ def _fit_model(yvar, specs, family="ols", fe_vars=(), cluster_var=None, vce="una
         _extra = len(np.asarray(rres.params)) - len(keep_names)
         if _extra > 0:
             keep_names = list(keep_names) + [f"cut{i + 1}" for i in range(_extra)]
+    if family == "nbreg":
+        keep_names = list(keep_names) + ["alpha"]
     params_all = pd.Series(np.asarray(rres.params, dtype=float), index=keep_names)
     # ologit thresholds get Stata-like names
     if family == "ologit":
@@ -1539,6 +1546,33 @@ def _fit_model(yvar, specs, family="ols", fe_vars=(), cluster_var=None, vce="una
         df_resid = float(rres.df_resid)
     except Exception:
         df_resid = float(len(sub) - len(keep_names))
+    if family == "nbreg":
+        # statsmodels returns alpha (natural scale) as the final parameter;
+        # Stata reports /lnalpha (with SE) and alpha rows. Insert /lnalpha
+        # before alpha with delta-method SE/covariances (z/p blank in Stata).
+        alpha = float(params_all["alpha"])
+        j = list(keep_names).index("alpha")
+        new_names = list(keep_names[:j]) + ["/lnalpha", "alpha"]
+        se_alpha = float(bse_all.iloc[j])
+        p_new = params_all.reindex(new_names)
+        if alpha > 0:
+            p_new["/lnalpha"] = np.log(alpha)
+        params_all = p_new
+        b_new = bse_all.reindex(new_names)
+        if alpha > 0:
+            b_new["/lnalpha"] = se_alpha / alpha
+        bse_all = b_new
+        cov_new = cov_all.reindex(index=new_names, columns=new_names)
+        if alpha > 0:
+            cov_new.loc["/lnalpha", "alpha"] = cov_new.loc["alpha", "alpha"] / alpha
+            cov_new.loc["alpha", "/lnalpha"] = cov_new.loc["/lnalpha", "alpha"]
+            cov_new.loc["/lnalpha", "/lnalpha"] = (se_alpha / alpha) ** 2
+            for nm in keep_names[:j]:
+                v = cov_all.loc["alpha", nm] / alpha
+                cov_new.loc["/lnalpha", nm] = v
+                cov_new.loc[nm, "/lnalpha"] = v
+        cov_all = cov_new
+        keep_names = new_names
     _f_stat = _f_pvalue = _llr = _llr_pvalue = None
     _f_df_model = 0
     try:
@@ -1597,6 +1631,7 @@ def _fit_model(yvar, specs, family="ols", fe_vars=(), cluster_var=None, vce="una
         "llr": _llr,
         "llr_pvalue": _llr_pvalue,
         "llf": _llf,
+        "irr": bool(irr),
         "llr_df": float(len([nm for nm in ordered if nm != "_cons" and not nm.startswith("/cut")])),
     }
     globals()["_last"] = res
@@ -1818,7 +1853,7 @@ def _fit_iv(yvar, specs, exog_specs, instr_specs, estimator="2sls", vce="unadjus
 
 def _print_est(res):
     fam = res.get("family", "")
-    labels = {"ols": "reg", "logit": "logit", "probit": "probit", "poisson": "poisson", "ologit": "ologit"}
+    labels = {"ols": "reg", "logit": "logit", "probit": "probit", "poisson": "poisson", "ologit": "ologit", "nbreg": "nbreg"}
     print(labels.get(fam, fam))
     print(f"Number of obs = {res['nobs']}")
     if res.get("wald") is not None and res["wald"] == res["wald"]:
@@ -1854,7 +1889,10 @@ def _print_est(res):
         else:
             crit = float(_stats.norm.ppf(1 - alpha / 2))
         lo, hi = coef - crit * se, coef + crit * se
-        print(f"{nm} {_fmt_num(coef)} {_fmt_num(se)} {_fmt_num(tv)} {_fmt_num(pv)} {_fmt_num(lo)} {_fmt_num(hi)}")
+        if res.get("irr") and fam == "nbreg" and not nm.startswith("/"):
+            print(f"{nm} {_fmt_num(float(np.exp(coef)))} {_fmt_num(float(np.exp(coef) * se))} {_fmt_num(tv)} {_fmt_num(pv)} {_fmt_num(float(np.exp(lo)))} {_fmt_num(float(np.exp(hi)))}")
+        else:
+            print(f"{nm} {_fmt_num(coef)} {_fmt_num(se)} {_fmt_num(tv)} {_fmt_num(pv)} {_fmt_num(lo)} {_fmt_num(hi)}")
     for nm in res.get("dropped", []):
         print(f"note: {nm} omitted because of collinearity")
 

@@ -2467,9 +2467,9 @@ class Translator:
             allowed |= {"absorb", "compact", "keepsingletons", "tol", "dof", "residuals", "savefe", "fe", "noconstant"}
         elif fe_mode == "xtfe":
             allowed |= {"fe", "i", "t", "rhos", "theta"}
-        if family in ("logit", "probit", "poisson"):
+        if family in ("logit", "probit", "poisson", "nbreg"):
             allowed |= ml_ignore
-        if family in ("logit", "probit", "poisson"):
+        if family in ("logit", "probit", "poisson", "nbreg"):
             allowed |= {"offset", "exposure"}
         if fe_mode == "absorbN":
             for bad in ("residuals", "savefe", "dof"):
@@ -2500,8 +2500,9 @@ class Translator:
                 vce = "cluster"
             else:
                 raise Unsupported(f"vce({varg[0]}) is not supported")
-        if "or" in options or "irr" in options:
+        if "or" in options or ("irr" in options and family != "nbreg"):
             raise Unsupported("logit/probit/poisson , or/irr (odds ratios) is not supported")
+        irr_flag = family == "nbreg" and "irr" in options
         if "robust" in options and vce != "cluster":
             vce = "robust"
         if "nocons" in options or "noconstant" in options:
@@ -2540,12 +2541,12 @@ class Translator:
                 raise Unsupported("xtreg, fe needs xtset or i(panelvar)")
             fe_vars = [panel_var]
         if "offset" in options:
-            if family not in ("logit", "probit", "poisson"):
-                raise Unsupported("offset() only supported for logit/probit/poisson")
+            if family not in ("logit", "probit", "poisson", "nbreg"):
+                raise Unsupported("offset() only supported for logit/probit/poisson/nbreg")
             offset_py = f"np.log(({self._expr(str(options['offset']).strip())}))"
         if "exposure" in options:
-            if family != "poisson":
-                raise Unsupported("exposure() only supported for poisson")
+            if family not in ("poisson", "nbreg"):
+                raise Unsupported("exposure() only supported for poisson/nbreg")
             offset_py = f"np.log(({self._expr(str(options['exposure']).strip())}))"
         mask = self._mask_code(qual)
         self.last_specs = specs
@@ -2566,6 +2567,8 @@ class Translator:
         kwargs.append(f"level={level!r}")
         if offset_py:
             kwargs.append(f"offset=({offset_py})")
+        if irr_flag:
+            kwargs.append("irr=True")
         if mask:
             kwargs.append(f"sample_mask=({mask})")
         call = f"_fit_model({depvar!r}, {specs!r}, family={family!r}, " + ", ".join(kwargs) + ")"
@@ -2686,6 +2689,9 @@ class Translator:
 
     def cmd_ologit(self, text, toks, stmt):
         return self._estimation(text, toks, stmt, "ologit")
+
+    def cmd_nbreg(self, text, toks, stmt):
+        return self._estimation(text, toks, stmt, "nbreg")
 
     def cmd_poisson(self, text, toks, stmt):
         return self._estimation(text, toks, stmt, "poisson")

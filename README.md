@@ -106,7 +106,8 @@ Unchecked items are the visible roadmap.
 - [x] Weights: `aweight`, `fweight` — `pweight` is treated as an analytic weight, so its standard errors are approximate
 - [x] `test`, `testparm` (linear hypotheses)
 - [x] `ivregress 2sls` / `liml` — endogenous/instrument parentheses, `i.` instruments, `vce(robust)`/`vce(cluster var)`, `small`; `gmm`/`cue` estimators not supported
-- [ ] `nbreg`, `glm`, `mlogit`/`mprobit`, `cloglog`
+- [x] `nbreg` (NB2 mean dispersion, `irr` display, `offset()`/`exposure()`, robust/cluster SEs)
+- [ ] `glm`, `mlogit`/`mprobit`, `cloglog`
 - [ ] `sem` / `gsem`, `mixed`, survival models (`stcox`, `streg`)
 - [ ] `xtreg` random effects / first differences, `xtlogit`
 - [ ] `bootstrap:` / `jackknife:` prefixes
