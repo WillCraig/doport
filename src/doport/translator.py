@@ -976,7 +976,7 @@ class Translator:
             raise Unsupported("empty numlist")
         vals: list[str] = []
         for item in items:
-            m = re.fullmatch(r"(-?[\d.]+)(?:\(\s*(-?[\d.]+)\s*\))?/(-?[\d.]+)", item)
+            m = re.fullmatch(r"(-?[\d.]+)(?:\((\s*-?[\d.]+\s*)\))?/?(-?[\d.]+)", item)
             if m:
                 start = float(m.group(1))
                 step = abs(float(m.group(2))) if m.group(2) else 1.0
@@ -3570,9 +3570,11 @@ class Translator:
         if self._last_family == "mlogit":
             raise Unsupported("margins after mlogit is not supported")
         body, options = self._body_and_options(text, toks)
-        self._check_options(options, {"dydx", "at", "post", "predict", "over", "subpop", "vce", "nose", "mcompare"})
-        if "subpop" in options or "post" in options or "predict" in options:
-            raise Unsupported("margins subpop()/post/predict() are not supported")
+        self._check_options(options, {"dydx", "at", "post", "predict", "over", "subpop", "vce", "nose", "mcompare", "atmeans"})
+        if "post" in options or "predict" in options:
+            raise Unsupported("margins post/predict() are not supported")
+        if "unconditional" in str(options.get("vce", "")):
+            raise Unsupported("margins vce(unconditional) is not supported")
         if self.last_fe_vars:
             raise Unsupported("margins after FE models (areg/reghdfe/xtreg) is not supported")
         over_var = None
@@ -3582,29 +3584,144 @@ class Translator:
                 raise Unsupported("margins over() with multiple variables is not supported")
             over_var = ov[0]
             self._require_plain_var(over_var)
-        # at(): var=(values) assignments; multi-value -> varying dims, single -> fixed
+
+        def _spec_var_names():
+            out = []
+            for sp in getattr(self, "last_specs", []) or []:
+                if sp[0] in ("c", "i", "dummy"):
+                    if sp[1] not in out:
+                        out.append(sp[1])
+                elif sp[0] == "inter":
+                    for comp in sp[1]:
+                        if comp[1] not in out:
+                            out.append(comp[1])
+            return out
+
+        def _stat_marker(tok):
+            t = tok.strip().lower()
+            if t in ("mean", "means"):
+                return "mean"
+            if t in ("median", "med"):
+                return "median"
+            if t == "min":
+                return "min"
+            if t == "max":
+                return "max"
+            mm = re.fullmatch(r"p(\d{1,2})", t)
+            if mm and 1 <= int(mm.group(1)) <= 99:
+                return t
+            return None
+
+        # at(): var=(numlist) assignments, var=value, and (stat) varlist
+        # groups; multi-value -> varying dims, single/stat -> fixed
         at_dims = []
         at_fixed = {}
+        if "atmeans" in options:
+            for _v in _spec_var_names():
+                at_fixed[_v] = ("stat", "mean")
         if "at" in options:
             at_text = str(options["at"]).strip()
-            matches = list(re.finditer(r"([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?:\(([^)]*)\)|([^\s]+))", at_text))
-            covered = "".join(m.group(0) for m in matches)
-            if not matches or re.sub(r"\s+", "", covered) != re.sub(r"\s+", "", at_text):
-                raise Unsupported("margins at() must be var=(values) assignments")
-            for m in matches:
-                avar = m.group(1)
-                self._require_plain_var(avar)
-                vals_raw = m.group(2) if m.group(2) is not None else m.group(3)
-                values = [self._scalar_literal(t) for t in self._var_tokens(vals_raw)]
+            n_at = len(at_text)
+            pos = 0
+
+            def _balanced(i0):
+                depth = 0
+                j = i0
+                while j < n_at:
+                    if at_text[j] == "(":
+                        depth += 1
+                    elif at_text[j] == ")":
+                        depth -= 1
+                        if depth == 0:
+                            return j
+                    j += 1
+                raise Unsupported("margins at() has unbalanced parentheses")
+
+            def _apply_values(avar, values):
                 if not values:
                     raise Unsupported("margins at() needs values")
                 if len(values) == 1:
                     at_fixed[avar] = values[0]
+                    at_dims[:] = [(v, vals) for v, vals in at_dims if v != avar]
                 else:
                     at_dims.append((avar, values))
+                    at_fixed.pop(avar, None)
+
+            while pos < n_at:
+                while pos < n_at and at_text[pos].isspace():
+                    pos += 1
+                if pos >= n_at:
+                    break
+                if at_text[pos] == "(":
+                    endp = _balanced(pos)
+                    inner = at_text[pos + 1 : endp].strip()
+                    stat = _stat_marker(inner)
+                    asobs = inner.lower() == "asobserved"
+                    if stat is None and not asobs:
+                        raise Unsupported(f"margins at() modifier ({inner}) is not supported")
+                    pos = endp + 1
+                    # following bare varnames (not followed by '=') take the stat
+                    while True:
+                        while pos < n_at and at_text[pos].isspace():
+                            pos += 1
+                        mm = re.match(r"([A-Za-z_][A-Za-z0-9_]*)", at_text[pos:])
+                        if not mm:
+                            break
+                        after = at_text[pos + mm.end() :]
+                        if re.match(r"\s*=", after):
+                            break
+                        vname = mm.group(1)
+                        pos += mm.end()
+                        if vname == "all":
+                            if asobs:
+                                for _v in _spec_var_names():
+                                    at_fixed.pop(_v, None)
+                            else:
+                                for _v in _spec_var_names():
+                                    at_fixed[_v] = ("stat", stat)
+                            continue
+                        self._require_plain_var(vname)
+                        if asobs:
+                            at_fixed.pop(vname, None)
+                        else:
+                            at_fixed[vname] = ("stat", stat)
+                    continue
+                mm = re.match(r"([A-Za-z_][A-Za-z0-9_]*)\s*=\s*", at_text[pos:])
+                if not mm:
+                    raise Unsupported("margins at() must be var=(values) assignments or (stat) varlist")
+                avar = mm.group(1)
+                self._require_plain_var(avar)
+                pos += mm.end()
+                if pos < n_at and at_text[pos] == "(":
+                    endp = _balanced(pos)
+                    inner = at_text[pos + 1 : endp]
+                    values = [self._scalar_literal(t) for t in self._numlist_values(inner)]
+                    pos = endp + 1
+                else:
+                    mm2 = re.match(r"[^\s]+", at_text[pos:])
+                    if not mm2:
+                        raise Unsupported("margins at() needs values")
+                    values = [self._scalar_literal(mm2.group(0))]
+                    pos += mm2.end()
+                _apply_values(avar, values)
         qual = self._split_qualifiers(body)
         tokens = self._var_tokens(qual["main"]) if qual["main"] else []
         mask = self._mask_code(qual)
+        if "subpop" in options:
+            sub_text = str(options["subpop"]).strip()
+            sub_parts = []
+            if sub_text.lower().startswith("if "):
+                sub_parts.append(self._mask_code({"if": sub_text[3:].strip()}))
+            else:
+                mm = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\s*(?:if\s+(.+))?$", sub_text, re.DOTALL)
+                if not mm:
+                    raise Unsupported("margins subpop() must be [varname] [if exp]")
+                self._require_plain_var(mm.group(1))
+                sub_parts.append(f"_mask(({self._expr(mm.group(1) + ' != 0')}))")
+                if mm.group(2):
+                    sub_parts.append(self._mask_code({"if": mm.group(2).strip()}))
+            submask = "(" + " & ".join(f"({p})" for p in sub_parts if p) + ")" if len(sub_parts) > 1 else sub_parts[0]
+            mask = submask if mask is None else f"(({mask}) & ({submask}))"
         # legacy single-variable at(): keep the established output path
         if not tokens and "dydx" not in options and over_var is None and len(at_dims) == 1 and not at_fixed:
             at_var, values = at_dims[0]
@@ -3655,8 +3772,6 @@ class Translator:
                     "fixed": dict(at_fixed),
                 }]
         elif not blocks:
-            if over_var is None:
-                raise Unsupported("bare margins (overall mean) is not supported; use margins var or dydx()")
             blocks = [{"kind": "plain", "var_levels": [], "fixed": None}]
         lines = [f"_samp = _margins_sample(_last, {mask})"]
         for block in blocks:

@@ -1,0 +1,21 @@
+# Stata 18 [R] margins manual, Example 7 (margex.dta, N=3000): predictive
+# margin at age=40 after logistic outcome i.sex i.group sex#group age
+# (manual p.18: margin .1133603, SE .0070731). The fixture uses the
+# equivalent numlist-range form at(age=(40(5)40)) plus the plain form;
+# z/p printed rounded in the manual and are excluded.
+name: stata_manual_margins_at
+source: "Stata 18 [R] margins manual, Example 7: https://www.stata.com/manuals18/rmargins.pdf (dataset https://www.stata-press.com/data/r18/margex.dta)"
+data:
+  url: "https://www.stata-press.com/data/r18/margex.dta"
+  filename: margex.dta
+stata: |
+  use "margex.dta", clear
+  logistic outcome i.sex i.group sex#group age
+  margins, at(age=(40(5)40))
+  margins, at(age=40)
+status: active
+expected:
+  - {label: "margin at age=40 (range form)", value: 0.1133603}
+  - {label: "se at age=40 (range form)", value: 0.0070731}
+  - {label: "margin at age=40 (plain form)", value: 0.1133603}
+  - {label: "se at age=40 (plain form)", value: 0.0070731}

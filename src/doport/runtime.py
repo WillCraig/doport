@@ -2187,6 +2187,7 @@ def _fit_model(yvar, specs, family="ols", fe_vars=(), cluster_var=None, vce="una
         "levels": levels_store,
         "fe_vars": fe_vars,
         "add_const": add_const,
+        "svy": bool(svy),
         "dropped": [nm for nm in dropped_all if nm not in fe_set],
         "sample": sub,
         "sample_index": list(sub.index),
@@ -3160,6 +3161,8 @@ def _predict(res, kind="default", outcome=None):
 
 
 def _margins_ame(res, var, sample):
+    if res.get("svy"):
+        raise ValueError("margins after svy: estimation is not supported by doport")
     fam = res.get("family")
     if fam == "ologit":
         raise ValueError("margins after ologit is not supported by doport")
@@ -3201,6 +3204,8 @@ def _margins_ame(res, var, sample):
 
 
 def _margins_cat(res, var, sample, values=None):
+    if res.get("svy"):
+        raise ValueError("margins after svy: estimation is not supported by doport")
     fam = res.get("family")
     if fam == "ologit":
         raise ValueError("margins after ologit is not supported by doport")
@@ -3266,10 +3271,28 @@ def _margins_cells(res, var_levels, sample, fixed=None):
     fixed: {var: value} held constant for every row. Returns
     [(combo-dict, estimate, se)] with delta-method SEs.
     """
+    if res.get("svy"):
+        raise ValueError("margins after svy: estimation is not supported by doport")
     fam = res.get("family")
     if fam == "ologit":
         raise ValueError("margins after ologit is not supported by doport")
     fixed = dict(fixed or {})
+    _est_sample = res.get("sample", sample)
+    for _v in list(fixed):
+        _lev = fixed[_v]
+        if isinstance(_lev, tuple) and len(_lev) == 2 and _lev[0] == "stat":
+            _col = pd.to_numeric(_est_sample[_v], errors="coerce")
+            _stat = _lev[1]
+            if _stat == "mean":
+                fixed[_v] = float(_col.mean())
+            elif _stat == "median":
+                fixed[_v] = float(_col.median())
+            elif _stat == "min":
+                fixed[_v] = float(_col.min())
+            elif _stat == "max":
+                fixed[_v] = float(_col.max())
+            elif _stat.startswith("p"):
+                fixed[_v] = float(np.nanpercentile(_col.to_numpy(dtype=float), float(_stat[1:])))
     dims = []
     total = 1
     for var, levels, require_cat in var_levels or []:

@@ -229,3 +229,85 @@ def test_logistic_or_and_poisson_irr_display(tmp_path):
     pfit = sm.Poisson(df["y"], sm.add_constant(pd.DataFrame({"a1": (df["a"] == 1).astype(float), "x": df["x"]}))).fit(disp=0)
     assert _has_num(out, np.exp(pfit.params["a1"]))
     assert _has_num(out, np.exp(pfit.params["x"]))
+
+
+def _lin_df():
+    rng = np.random.default_rng(2)
+    n = 300
+    df = pd.DataFrame(
+        {
+            "y": rng.normal(size=n),
+            "x": rng.normal(size=n),
+            "z": rng.integers(0, 2, n).astype(float),
+        }
+    )
+    df["y"] = 1 + 2 * df["x"] + 3 * df["z"] + rng.normal(size=n)
+    return df
+
+
+def _ols_gt(df):
+    y = df["y"].to_numpy(float)
+    X = np.column_stack([df["x"], df["z"], np.ones(len(df))])
+    r = sm.OLS(y, X).fit()
+    return r.params, np.asarray(r.cov_params())
+
+
+def test_margins_at_numlist_range(tmp_path):
+    df = _lin_df()
+    beta, _ = _ols_gt(df)
+    src = 'use "in.dta", clear\nreg y x z\nmargins, at(x=(0(1)5))\n'
+    ns, out, res = exec_do(tmp_path, src, dataframes={"in.dta": df})
+    assert res.unverified_count == 0
+    for v in range(6):
+        gt = beta[0] * v + beta[1] * df["z"].mean() + beta[2]
+        assert _has_num(out, gt, rel=1e-4), (v, gt, out)
+
+
+def test_margins_at_stat_forms(tmp_path):
+    df = _lin_df()
+    beta, _ = _ols_gt(df)
+    src = 'use "in.dta", clear\nreg y x z\nmargins, at((mean) x (median) z)\n'
+    ns, out, res = exec_do(tmp_path, src, dataframes={"in.dta": df})
+    assert res.unverified_count == 0
+    gt = beta[0] * df["x"].mean() + beta[1] * df["z"].median() + beta[2]
+    assert _has_num(out, gt, rel=1e-4)
+
+
+def test_margins_atmeans_and_bare(tmp_path):
+    df = _lin_df()
+    beta, V = _ols_gt(df)
+    src = 'use "in.dta", clear\nreg y x z\nmargins, atmeans\n'
+    ns, out, res = exec_do(tmp_path, src, dataframes={"in.dta": df})
+    assert res.unverified_count == 0
+    gt = beta[0] * df["x"].mean() + beta[1] * df["z"].mean() + beta[2]
+    assert _has_num(out, gt, rel=1e-4)
+    src = 'use "in.dta", clear\nreg y x z\nmargins\n'
+    ns, out, res = exec_do(tmp_path, src, dataframes={"in.dta": df})
+    assert res.unverified_count == 0
+    # overall predictive mean after OLS = mean of y; SE from delta method
+    g = np.array([df["x"].mean(), df["z"].mean(), 1.0])
+    se = float(np.sqrt(g @ V @ g))
+    assert _has_num(out, float(df["y"].mean()), rel=1e-4)
+    assert _has_num(out, se, rel=1e-3)
+
+
+def test_margins_subpop(tmp_path):
+    df = _lin_df()
+    beta, V = _ols_gt(df)
+    for sub in ("subpop(if z==1)", "subpop(z)"):
+        src = f'use "in.dta", clear\nreg y x z\nmargins, {sub}\n'
+        ns, out, res = exec_do(tmp_path, src, dataframes={"in.dta": df})
+        assert res.unverified_count == 0, sub
+        subdf = df[df["z"] == 1]
+        g = np.array([subdf["x"].mean(), 1.0, 1.0])  # z fixed at 1 in subpop rows... z col mean = 1
+        gt = float(beta[0] * subdf["x"].mean() + beta[1] * 1.0 + beta[2])
+        se = float(np.sqrt(g @ V @ g))
+        assert _has_num(out, gt, rel=1e-4), sub
+        assert _has_num(out, se, rel=1e-3), sub
+
+
+def test_margins_vce_unconditional_gate(tmp_path):
+    df = _lin_df()
+    src = 'use "in.dta", clear\nreg y x z\nmargins, vce(unconditional) subpop(z)\n'
+    ns, out, res = exec_do(tmp_path, src, dataframes={"in.dta": df})
+    assert res.unverified_count >= 1
