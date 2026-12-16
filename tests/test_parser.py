@@ -121,3 +121,29 @@ def test_unsupported_is_unverified_not_partial(tmp_path):
     assert res.unverified_count == 2
     assert "# UNVERIFIED" in res.code
     assert "graph twoway scatter y x" in res.code
+
+
+def test_else_block_execution(tmp_path):
+    src = (
+        'use "in.dta", clear\n'
+        "sum x\n"
+        'if (r(max) > 5) {\n display "big"\n}\n'
+        'else {\n display "small"\n}\n'
+    )
+    _, out, res = exec_do(tmp_path, src, dataframes={"in.dta": sample_df()})
+    assert res.unverified_count == 0
+    assert "big" in out
+    assert "small" not in out
+
+
+def test_else_if_chain_execution(tmp_path):
+    src = (
+        'use "in.dta", clear\n'
+        "sum x\n"
+        'if (r(max) > 100) {\n display "huge"\n} else if (r(max) > 5) {\n display "big"\n'
+        '} else if (r(max) > 1) {\n display "some"\n} else {\n display "tiny"\n}\n'
+    )
+    _, out, res = exec_do(tmp_path, src, dataframes={"in.dta": sample_df()})
+    assert res.unverified_count == 0
+    assert "big" in out
+    assert "huge" not in out and "some" not in out and "tiny" not in out

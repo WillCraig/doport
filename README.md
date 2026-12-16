@@ -143,7 +143,8 @@ Unchecked items are the visible roadmap.
 - [x] `do` / `run` includes (static filenames, inlined relative to the do-file)
 - [x] Stata command abbreviations (`sum`, `tab`, `g`, `loc`, `glo`, ...)
 - [ ] `program define` / `end` and user programs with `syntax`
-- [ ] `while` loops, `else` blocks
+- [x] `else` blocks (including `else if` chains)
+- [ ] `while` loops
 - [ ] Extended macro functions (`: word count`, `: list`, ...)
 - [ ] `capture` with return-code branching (`_rc`), `mata`
 
