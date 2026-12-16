@@ -84,14 +84,12 @@ Unchecked items are the visible roadmap.
 - [x] `merge` 1:1, 1:m, m:1, m:m (Stata positional matching with recycling), `update`/`replace`, `keepusing()`, `keep()` (incl. numeric codes), `generate()`/`indicator()`/`nogenerate`
 - [x] `append` (multiple `using()` files)
 - [x] `collapse` (common functions, `by()`)
-- [x] `reshape long` / `reshape wide` (+ `short` common forms) — existing `j()` variable not supported
+- [x] `reshape long` / `reshape wide` (+ `short` as a `wide` alias) — required `i()`, `j()` with optional values subsets/ranges (`j(year 80-82)`), `@` stub patterns, multiple stubs, `string`/`underscore` j identifiers, omitted `j()` on long (creates variable `j`), bare `reshape long`/`wide` reversal of the last reshape; non-`i()` variables must be constant within `i()` as in Stata — `favor()`, if/in qualifiers, `reshape error`/`clear`, and the advanced `reshape i/j/xij/xi` syntax not supported
 - [x] `duplicates drop` / `tag` / `list` / `report`
 - [x] `preserve` / `restore`
 - [x] `cd`, `label define`/`values`/`data`/`variable` (tracked for `decode`; otherwise no output effect)
 - [x] `set seed` (fixes the NumPy seed), other `set` options ignored as no-ops
 - [ ] `mvdecode` / `mvencode`, `contract`, `fillin`, `joinby`
-- [ ] `reshape` with pre-existing `j()` / `by()` forms
-- [ ] Survey design declarations (`svyset`, `svy:` prefix)
 
 ### Estimation
 

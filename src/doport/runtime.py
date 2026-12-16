@@ -49,6 +49,7 @@ _label_values = {}
 _preserve_stack = []
 _panel_var = None
 _time_var = None
+_reshape_state = None
 
 
 def _df():
@@ -955,35 +956,141 @@ def _collapse(dframe, byvars, specs, mask=None):
     return pd.DataFrame([row]).reset_index(drop=True)
 
 
-def _reshape_long(dframe, stub, jvar, idvars=None):
-    wide = [c for c in dframe.columns if c.startswith(stub) and len(c) > len(stub)]
+def _reshape_pattern(stub):
+    if "@" in stub:
+        pre, post = stub.split("@", 1)
+        return pre, post
+    return stub, ""
 
-    def _is_wide(c):
-        suf = c[len(stub) :]
-        return bool(suf) and all((ch.isdigit() or ch == "-") for ch in suf[1:]) if suf[:1] in ("-",) else bool(suf)
 
-    wide = [c for c in wide if _is_wide(c)]
-    if idvars is None:
-        idvars = [c for c in dframe.columns if c not in wide]
-    long_df = dframe.melt(id_vars=list(idvars), value_vars=wide, var_name="__wide", value_name=stub)
-    suffix = long_df["__wide"].map(lambda c: c[len(stub) :])
+def _reshape_jformat(v, string):
+    if string:
+        return str(v)
+    fv = float(v)
+    return str(int(fv)) if fv == int(fv) else repr(fv)
+
+
+def _reshape_suffix(suf, string, underscore):
+    if underscore and suf.startswith("_"):
+        suf = suf[1:]
+    if string:
+        return suf if suf else None
+    if re.fullmatch(r"-?\d+", suf):
+        return int(suf)
     try:
-        jvals = suffix.astype(int)
-    except Exception:
-        jvals = suffix
-    long_df[jvar] = jvals
-    long_df = long_df.drop(columns=["__wide"])
-    long_df = long_df.sort_values(list(idvars) + [jvar], na_position="last").reset_index(drop=True)
-    return long_df
+        return float(suf)
+    except ValueError:
+        return None
 
 
-def _reshape_short(dframe, stub, ivars, jvar):
-    sub = dframe.copy()
-    piv = sub.pivot(index=list(ivars), columns=jvar, values=stub)
-    piv.columns = [f"{stub}{c}" for c in piv.columns]
-    out = piv.reset_index()
-    out = out.sort_values(list(ivars), na_position="last").reset_index(drop=True)
-    return out
+def _reshape_check_const(dframe, ivars, others):
+    for v in others:
+        if len(dframe) and dframe.groupby(list(ivars))[v].nunique(dropna=False).max() > 1:
+            raise ValueError(f"reshape: variable {v} not constant within {' '.join(ivars)}")
+
+
+def _reshape_long(dframe, stubs, ivars, jvar, jvalues=None, string=False, underscore=False):
+    ivars = list(ivars)
+    families = []
+    used_cols = []
+    for stub in stubs:
+        pre, post = _reshape_pattern(stub)
+        outname = pre + post
+        cols = []
+        for c in dframe.columns:
+            if c in ivars or c == jvar:
+                continue
+            if post:
+                if not (c.startswith(pre) and c.endswith(post) and len(c) > len(pre) + len(post)):
+                    continue
+                suf = c[len(pre) : len(c) - len(post)]
+            else:
+                if not (c.startswith(pre) and len(c) > len(pre)):
+                    continue
+                suf = c[len(pre) :]
+            jv = _reshape_suffix(suf, string, underscore)
+            if jv is None:
+                continue
+            if jvalues is not None and jv not in jvalues:
+                continue
+            cols.append((jv, c))
+        if not cols:
+            raise ValueError(f"reshape long: no variables match stub {stub}")
+        families.append((outname, cols))
+        used_cols += [c for _, c in cols]
+    if jvar in dframe.columns and jvar not in used_cols:
+        raise ValueError(f"reshape long: j variable {jvar} already exists in the data")
+    others = [c for c in dframe.columns if c not in ivars and c not in used_cols]
+    _reshape_check_const(dframe, ivars, others)
+    merged = dframe[ivars + others].drop_duplicates(subset=ivars).copy()
+    stub_outs = []
+    for outname, cols in families:
+        melted = dframe[ivars + [c for _, c in cols]].melt(
+            id_vars=ivars, value_vars=[c for _, c in cols], var_name="__c", value_name=outname
+        )
+        jmap = {c: jv for jv, c in cols}
+        melted[jvar] = melted["__c"].map(jmap)
+        melted = melted.drop(columns=["__c"])
+        keys = ivars + [jvar] if jvar in merged.columns else ivars
+        merged = merged.merge(melted, on=keys, how="outer")
+        stub_outs.append(outname)
+    merged = merged[ivars + [jvar] + others + stub_outs]
+    merged = merged.sort_values(ivars + [jvar], na_position="last").reset_index(drop=True)
+    globals()["_reshape_state"] = {
+        "now": "long", "stubs": list(stubs), "i": ivars, "j": jvar,
+        "jvalues": jvalues, "string": bool(string), "underscore": bool(underscore),
+    }
+    return merged
+
+
+def _reshape_wide(dframe, stubs, ivars, jvar, jvalues=None, string=False):
+    ivars = list(ivars)
+    outnames = []
+    for stub in stubs:
+        pre, post = _reshape_pattern(stub)
+        outname = pre + post
+        if outname not in dframe.columns:
+            raise ValueError(f"reshape wide: variable {outname} not found")
+        outnames.append(outname)
+    if jvar not in dframe.columns:
+        raise ValueError(f"reshape wide: j variable {jvar} not found")
+    sub = dframe
+    if jvalues is not None:
+        sub = dframe[dframe[jvar].isin(jvalues)]
+    levels = sorted(sub[jvar].dropna().unique().tolist())
+    if len(sub) and sub.duplicated(subset=ivars + [jvar]).any():
+        raise ValueError("reshape wide: i() and j() do not uniquely identify observations")
+    others = [c for c in dframe.columns if c not in ivars and c != jvar and c not in outnames]
+    _reshape_check_const(sub, ivars, others)
+    merged = sub[ivars + others].drop_duplicates(subset=ivars).copy()
+    for stub, outname in zip(stubs, outnames):
+        pre, post = _reshape_pattern(stub)
+        piv = sub.pivot(index=ivars, columns=jvar, values=outname)
+        piv = piv.reindex(columns=levels)
+        piv.columns = [f"{pre}{_reshape_jformat(v, string)}{post}" for v in piv.columns]
+        merged = merged.merge(piv.reset_index(), on=ivars, how="left")
+    merged = merged.sort_values(ivars, na_position="last").reset_index(drop=True)
+    globals()["_reshape_state"] = {
+        "now": "wide", "stubs": list(stubs), "i": ivars, "j": jvar,
+        "jvalues": jvalues, "string": bool(string), "underscore": False,
+    }
+    return merged
+
+
+def _reshape_revert(kind):
+    st = globals().get("_reshape_state")
+    want_now = "wide" if kind == "long" else "long"
+    need = "wide" if kind == "long" else "long"
+    if not st or st.get("now") != want_now:
+        raise ValueError(f"reshape {kind} without arguments requires a preceding reshape {need}")
+    if kind == "long":
+        return _reshape_long(
+            _df(), st["stubs"], st["i"], st["j"],
+            jvalues=st["jvalues"], string=st["string"], underscore=st["underscore"],
+        )
+    return _reshape_wide(
+        _df(), st["stubs"], st["i"], st["j"], jvalues=st["jvalues"], string=st["string"]
+    )
 
 
 def _weighted_mean_sd(values, weights, wtype):
