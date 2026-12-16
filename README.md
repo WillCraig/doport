@@ -101,7 +101,7 @@ Unchecked items are the visible roadmap.
 - [x] `ologit`
 - [x] `poisson` (`offset()`, `exposure()`, `irr` display)
 - [x] `areg` (absorb), `reghdfe` (absorb; multi-way FE via pyfixest with the `fe` extra, otherwise a dummy-variable fallback — `dof()`/`savefe` not supported)
-- [x] `xtreg, fe` (partial: fixed effects only, via LSDV; no `re`/`fd`)
+- [x] `xtreg, fe`/`re` (partial: fixed effects via LSDV; random effects Swamy–Arora GLS with conventional VCE — `sa`/`mle`/`pa` and `vce(robust/cluster)` not supported; `fd` not supported)
 - [x] Standard errors: `robust`, `hc1`/`hc2`/`hc3`, and `cluster()` (one variable; two variables via Cameron-Gelbach-Miller with Stata's small-sample corrections, linear models only — with two-way clustering, fixed-effects models use the dummy-variable fallback, so >1,000 absorbed levels raise a clear error instead)
 - [x] Weights: `aweight`, `fweight` — `pweight` is treated as an analytic weight, so its standard errors are approximate
 - [x] `test`, `testparm` (linear hypotheses)
@@ -109,7 +109,7 @@ Unchecked items are the visible roadmap.
 - [x] `nbreg` (NB2 mean dispersion, `irr` display, `offset()`/`exposure()`, robust/cluster SEs)
 - [ ] `glm`, `mlogit`/`mprobit`, `cloglog`
 - [ ] `sem` / `gsem`, `mixed`, survival models (`stcox`, `streg`)
-- [ ] `xtreg` random effects / first differences, `xtlogit`
+- [ ] `xtreg` first differences, `xtlogit`
 - [ ] `bootstrap:` / `jackknife:` prefixes
 - [ ] `heckman` and other selection models
 

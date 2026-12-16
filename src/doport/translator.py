@@ -2465,6 +2465,7 @@ class Translator:
         level = 95
         fe_vars: list[str] = []
         panel_var = None
+        xtre = False
         offset_py = None
         display_ignore = {
             "nolog", "noheader", "nolegend", "noprompt", "nofootnote", "coeflegend",
@@ -2480,7 +2481,7 @@ class Translator:
         elif fe_mode == "absorbN":
             allowed |= {"absorb", "compact", "keepsingletons", "tol", "dof", "residuals", "savefe", "fe", "noconstant"}
         elif fe_mode == "xtfe":
-            allowed |= {"fe", "i", "t", "rhos", "theta"}
+            allowed |= {"fe", "re", "i", "t", "rhos", "theta"}
         if family in ("logit", "probit", "poisson", "nbreg"):
             allowed |= ml_ignore
         if family in ("logit", "probit", "poisson", "nbreg"):
@@ -2545,8 +2546,8 @@ class Translator:
             for v in fe_vars:
                 self._require_plain_var(v)
         elif fe_mode == "xtfe":
-            if "fe" not in options:
-                raise Unsupported("only xtreg, fe is supported (re is unchecked)")
+            if "fe" in options and "re" in options:
+                raise Unsupported("xtreg, fe and re cannot be combined")
             if "i" in options:
                 iv = self._var_tokens(str(options["i"]))
                 if len(iv) != 1:
@@ -2555,8 +2556,11 @@ class Translator:
             elif self.panel_var:
                 panel_var = self.panel_var
             else:
-                raise Unsupported("xtreg, fe needs xtset or i(panelvar)")
-            fe_vars = [panel_var]
+                raise Unsupported("xtreg needs xtset or i(panelvar)")
+            if "fe" in options:
+                fe_vars = [panel_var]
+            else:
+                xtre = True
         if "offset" in options:
             if family not in ("logit", "probit", "poisson", "nbreg"):
                 raise Unsupported("offset() only supported for logit/probit/poisson/nbreg")
@@ -2592,6 +2596,18 @@ class Translator:
             kwargs.append("or_display=True")
         if mask:
             kwargs.append(f"sample_mask=({mask})")
+        if xtre:
+            if wpy:
+                raise Unsupported("weighted xtreg, re is not supported")
+            if vce != "unadjusted":
+                raise Unsupported("xtreg, re with vce() options is not supported (conventional only)")
+            re_kwargs = [f"level={level!r}"]
+            if not add_const:
+                re_kwargs.append("add_const=False")
+            if mask:
+                re_kwargs.append(f"sample_mask=({mask})")
+            re_call = f"_fit_xtreg_re({depvar!r}, {specs!r}, {panel_var!r}, " + ", ".join(re_kwargs) + ")"
+            return wnotes + [f"_last = {re_call}", "_print_est(_last)"]
         call = f"_fit_model({depvar!r}, {specs!r}, family={family!r}, " + ", ".join(kwargs) + ")"
         return wnotes + [f"_last = {call}", "_print_est(_last)"]
 
