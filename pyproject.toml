@@ -36,9 +36,8 @@ testpaths = ["tests"]
 [tool.ruff]
 target-version = "py311"
 line-length = 120
+[tool.ruff.lint]
+select = ["E", "F"]
 # E501: generated-code strings in runtime.py/translator.py contain long
 # intentional lines; lint budget goes to real defects (E/F) not wrapping.
 ignore = ["E501"]
-
-[tool.ruff.lint]
-select = ["E", "F"]
