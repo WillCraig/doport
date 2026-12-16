@@ -1747,7 +1747,88 @@ def _fit_pyfixest(sub, yvar, X, names, fe_vars, cluster_var, vce, weights, wtype
     return params_s, bse_s, p_s, cov2, df_resid, fitted
 
 
-def _fit_model(yvar, specs, family="ols", fe_vars=(), cluster_var=None, vce="unadjusted", weights=None, weight_type=None, add_const=True, panel_var=None, level=95, offset=None, sample_mask=None, irr=False, or_display=False, cluster_vars=None):
+_svy_design = {}
+
+
+def _svyset(psu=None, weight=None, strata=None, fpc=None, singleunit="missing", clear=False, show=False):
+    if clear:
+        _svy_design.clear()
+        print("Survey design cleared")
+        return
+    if show:
+        if not _svy_design:
+            print("# note: no survey design set (run svyset first)")
+        else:
+            print(f"Sampling weights: {_svy_design.get('weight') or '<none>'}")
+            print("VCE: linearized")
+            print(f"Single unit: {_svy_design.get('singleunit', 'missing')}")
+            print(f"Strata 1: {_svy_design.get('strata') or '<one>'}")
+            print(f"Sampling unit 1: {_svy_design.get('psu') or '<observations>'}")
+            print(f"FPC 1: {_svy_design.get('fpc') or '<zero>'}")
+        return
+    _svy_design.clear()
+    _svy_design.update(
+        {"psu": psu, "weight": weight, "strata": strata, "fpc": fpc, "singleunit": singleunit}
+    )
+    print(f"Sampling weights: {weight or '<none>'}")
+    print("VCE: linearized")
+    print(f"Single unit: {singleunit}")
+    print(f"Strata 1: {strata or '<one>'}")
+    print(f"Sampling unit 1: {psu or '<observations>'}")
+    print(f"FPC 1: {fpc or '<zero>'}")
+
+
+def _svy_linearized(scores, bread, sub):
+    """Taylor-linearized VCE for a single-stage design.
+
+    scores: (n, k) per-observation score contributions (already weighted)
+    bread: inverse Hessian; sub: estimation-sample rows (design vars as
+    columns). Returns (V, df_r) with df_r = #PSUs - #strata.
+    """
+    strata_name = _svy_design.get("strata")
+    psu_name = _svy_design.get("psu")
+    fpc_name = _svy_design.get("fpc")
+    singleunit = _svy_design.get("singleunit", "missing")
+    n = len(sub)
+    k = scores.shape[1]
+    svals = sub[strata_name].to_numpy() if strata_name else np.zeros(n, dtype=object)
+    pvals = sub[psu_name].to_numpy() if psu_name else np.arange(n)
+    meat = np.zeros((k, k))
+    n_psu_total = 0
+    n_strata_total = 0
+    singleton_missing = False
+    for h in pd.unique(svals):
+        idx_h = np.where(svals == h)[0]
+        n_strata_total += 1
+        totals = {}
+        for i in idx_h:
+            totals.setdefault(pvals[i], np.zeros(k))
+            totals[pvals[i]] += scores[i]
+        T = np.array(list(totals.values()))
+        m_h = len(T)
+        n_psu_total += m_h
+        if m_h == 1:
+            if singleunit == "certainty":
+                continue
+            singleton_missing = True
+            continue
+        dev = T - T.mean(axis=0)
+        contrib = (m_h / (m_h - 1.0)) * (dev.T @ dev)
+        if fpc_name:
+            fpc_vals = pd.to_numeric(sub[fpc_name].iloc[idx_h], errors="coerce").to_numpy(dtype=float)
+            fpc_vals = fpc_vals[~np.isnan(fpc_vals)]
+            if len(fpc_vals):
+                M_h = float(fpc_vals[0])
+                if M_h > 0:
+                    contrib = contrib * max(1.0 - m_h / M_h, 0.0)
+        meat += contrib
+    df_r = float(n_psu_total - n_strata_total)
+    if singleton_missing:
+        return np.full((k, k), np.nan), df_r
+    return bread @ meat @ bread, df_r
+
+
+def _fit_model(yvar, specs, family="ols", fe_vars=(), cluster_var=None, vce="unadjusted", weights=None, weight_type=None, add_const=True, panel_var=None, level=95, offset=None, sample_mask=None, irr=False, or_display=False, cluster_vars=None, svy=False):
     d = _df()
     specs = list(specs)
     fe_vars = list(fe_vars)
@@ -1756,6 +1837,11 @@ def _fit_model(yvar, specs, family="ols", fe_vars=(), cluster_var=None, vce="una
         cluster_var = clusters[0]
     if len(clusters) > 1 and family != "ols":
         raise RuntimeError("multi-way clustering is only supported for linear models in doport v1")
+    _svy_wname = None
+    if svy:
+        if not _svy_design:
+            raise RuntimeError("svy: no survey design has been set (run svyset first)")
+        _svy_wname = _svy_design.get("weight")
     needed = [yvar] + _spec_vars(specs) + fe_vars
     for _cv in clusters:
         if _cv not in needed:
@@ -1772,6 +1858,8 @@ def _fit_model(yvar, specs, family="ols", fe_vars=(), cluster_var=None, vce="una
         sm_arr = np.asarray(sample_mask, dtype=bool)
         if len(sm_arr) == len(d):
             mask &= pd.Series(sm_arr, index=d.index)
+    if svy and _svy_wname:
+        mask &= pd.to_numeric(d[_svy_wname], errors="coerce").notna()
     sub = d.loc[mask].copy()
     levels_store: dict = {}
     X, names, levels_store = _expand_terms(sub, specs, levels_store)
@@ -1779,6 +1867,12 @@ def _fit_model(yvar, specs, family="ols", fe_vars=(), cluster_var=None, vce="una
     wvals = None
     if wser is not None:
         wvals = pd.to_numeric(wser.loc[sub.index], errors="coerce").to_numpy(dtype=float)
+    if svy:
+        wvals = (
+            pd.to_numeric(sub[_svy_wname], errors="coerce").to_numpy(dtype=float)
+            if _svy_wname
+            else np.ones(len(sub))
+        )
     # pyfixest path for FE models (falls back to LSDV below on any failure)
     if fe_vars and family == "ols" and _pf is not None and not os.environ.get("DOPORT_NO_PYFIXEST") and len(clusters) < 2:
         try:
@@ -1818,7 +1912,7 @@ def _fit_model(yvar, specs, family="ols", fe_vars=(), cluster_var=None, vce="una
                 "dummy-variable fallback; install pyfixest (pip install 'doport[fe]')"
             )
     # LSDV / standard path
-    if weight_type == "pw" and vce == "unadjusted" and not clusters:
+    if weight_type == "pw" and vce == "unadjusted" and not clusters and not svy:
         vce = "robust"  # Stata: pweights imply robust VCE by default
     Xall = X.copy()
     fe_names = []
@@ -1857,7 +1951,7 @@ def _fit_model(yvar, specs, family="ols", fe_vars=(), cluster_var=None, vce="una
         r2 = float(rres.rsquared) if hasattr(rres, "rsquared") else None
         fitted = pd.Series(np.asarray(rres.fittedvalues), index=sub.index)
     elif family in ("logit", "probit"):
-        fam = sm.families.Binomial()
+        fam = sm.families.Binomial(link=sm.families.links.Probit()) if family == "probit" else sm.families.Binomial()
         if wvals is not None or off is not None:
             model = sm.GLM(y.to_numpy(dtype=float), Xk.to_numpy(dtype=float), family=fam, freq_weights=wvals, offset=off)
             rres = _robust_glm(model, cluster_var, vce, sub)
@@ -2022,6 +2116,35 @@ def _fit_model(yvar, specs, family="ols", fe_vars=(), cluster_var=None, vce="una
         t_all = params_all / bse_all.replace(0, np.nan)
         _dfm = max(min(len(pd.unique(_k1)), len(pd.unique(_k2))) - 1, 1)
         p_all = pd.Series(2 * _stats.t.sf(np.abs(t_all.to_numpy(dtype=float)), _dfm), index=keep_names)
+    if svy:
+        _X = Xk.to_numpy(dtype=float)
+        _beta = params_all.to_numpy(dtype=float)[: _X.shape[1]]
+        _yv = y.to_numpy(dtype=float)
+        _mu = fitted.to_numpy(dtype=float)
+        _w = np.asarray(wvals, dtype=float)
+        if family == "ols":
+            _bread = np.linalg.pinv(_X.T @ (_X * _w[:, None]))
+            _scores = _X * (_w * (_yv - _X @ _beta))[:, None]
+        elif family == "logit":
+            _bread = cov_all.to_numpy(dtype=float)
+            _scores = _X * (_w * (_yv - _mu))[:, None]
+        elif family == "probit":
+            _bread = cov_all.to_numpy(dtype=float)
+            _eta = _X @ _beta
+            _den = np.clip(_mu * (1.0 - _mu), 1e-12, None)
+            _scores = _X * (_w * (_yv - _mu) * _stats.norm.pdf(_eta) / _den)[:, None]
+        elif family == "poisson":
+            _bread = cov_all.to_numpy(dtype=float)
+            _scores = _X * (_w * (_yv - _mu))[:, None]
+        else:
+            raise RuntimeError(f"svy: linearized VCE is not implemented for family {family}")
+        _V, _df_r = _svy_linearized(_scores, _bread, sub)
+        cov_all = pd.DataFrame(_V, index=keep_names, columns=keep_names)
+        bse_all = pd.Series(np.sqrt(np.maximum(np.diag(_V), 0.0)), index=keep_names)
+        bse_all = bse_all.where(~np.isnan(np.diag(_V)), np.nan)
+        t_all = params_all / bse_all.replace(0, np.nan)
+        p_all = pd.Series(2 * _stats.t.sf(np.abs(t_all.to_numpy(dtype=float)), max(_df_r, 1.0)), index=keep_names)
+        df_resid = float(_df_r)
     _f_stat = _f_pvalue = _llr = _llr_pvalue = None
     _f_df_model = 0
     try:

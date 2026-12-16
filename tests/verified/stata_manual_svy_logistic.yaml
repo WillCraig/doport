@@ -1,0 +1,26 @@
+# Stata 18 [SVY] svy estimation manual, Example 2 (p.109): svy: logistic
+# highbp height weight age female on nhanes2d.dta (design already set in
+# the dataset: pweight=finalwgt, strata(strata), psu(psu); the do-file
+# below re-declares the same design explicitly). Odds ratios and their
+# SEs printed in the manual; t/P (design df=31) printed rounded, excluded.
+name: stata_manual_svy_logistic
+source: "Stata 18 [SVY] svy estimation manual, Example 2: https://www.stata.com/manuals18/svy.pdf (dataset https://www.stata-press.com/data/r18/nhanes2d.dta)"
+data:
+  url: "https://www.stata-press.com/data/r18/nhanes2d.dta"
+  filename: nhanes2d.dta
+stata: |
+  use "nhanes2d.dta", clear
+  svyset psu [pweight=finalwgt], strata(strata)
+  svy: logistic highbp height weight age female
+status: active
+expected:
+  - {label: "height OR", value: 0.9657022}
+  - {label: "height OR se", value: 0.0051511}
+  - {label: "weight OR", value: 1.053023}
+  - {label: "weight OR se", value: 0.0026902}
+  - {label: "age OR", value: 1.050059}
+  - {label: "age OR se", value: 0.0019761}
+  - {label: "female OR", value: 0.6272129}
+  - {label: "female OR se", value: 0.0368195}
+  - {label: "_cons OR", value: 0.716868}
+  - {label: "_cons OR se", value: 0.6106878}
