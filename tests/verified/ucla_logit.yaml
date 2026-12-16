@@ -1,0 +1,25 @@
+# UCLA OARC "Stata Data Analysis Examples: Logistic Regression" (archived page).
+# Model: logit admit gre gpa i.rank on binary.dta (400 obs).
+name: ucla_logit
+source: "UCLA OARC DAE logit page, archived 2017-02-10: https://web.archive.org/web/20170210084551/http://www.ats.ucla.edu/stat/stata/dae/logit.htm"
+data:
+  url: "https://stats.idre.ucla.edu/stat/stata/dae/binary.dta"
+  filename: binary.dta
+stata: |
+  use "binary.dta", clear
+  logit admit gre gpa i.rank
+status: active
+tol: {abs: 0.0001, rel: 0.001}
+expected:
+  - {label: "gre coef", value: 0.0022644}
+  - {label: "gre se", value: 0.001094}
+  - {label: "gpa coef", value: 0.8040377}
+  - {label: "gpa se", value: 0.3318193}
+  - {label: "2.rank coef", value: -0.6754429}
+  - {label: "2.rank se", value: 0.3164897}
+  - {label: "3.rank coef", value: -1.340204}
+  - {label: "3.rank se", value: 0.3453064}
+  - {label: "4.rank coef", value: -1.551464}
+  - {label: "4.rank se", value: 0.4178316}
+  - {label: "log likelihood", value: -229.25875}
+  - {label: "LR chi2(5)", value: 41.46}

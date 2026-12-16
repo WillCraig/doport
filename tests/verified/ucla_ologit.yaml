@@ -1,0 +1,25 @@
+# UCLA OARC "Stata Data Analysis Examples: Ordered Logistic Regression" (archived page).
+# Model: ologit apply i.pared i.public gpa on ologit.dta (400 obs).
+name: ucla_ologit
+source: "UCLA OARC DAE ologit page, archived 2017-02-10: https://web.archive.org/web/20170210093646/http://www.ats.ucla.edu/stat/stata/dae/ologit.htm"
+data:
+  url: "https://stats.idre.ucla.edu/stat/data/ologit.dta"
+  filename: ologit.dta
+stata: |
+  use "ologit.dta", clear
+  ologit apply i.pared i.public gpa
+status: active
+tol: {abs: 0.0001, rel: 0.001}
+expected:
+  - {label: "1.pared coef", value: 1.047664}
+  - {label: "1.pared se", value: 0.2657891}
+  - {label: "1.public coef", value: -0.0586828}
+  - {label: "1.public se", value: 0.2978588}
+  - {label: "gpa coef", value: 0.6157458}
+  - {label: "gpa se", value: 0.2606311}
+  - {label: "/cut1 coef", value: 2.203323}
+  - {label: "/cut1 se", value: 0.7795353}
+  - {label: "/cut2 coef", value: 4.298767}
+  - {label: "/cut2 se", value: 0.8043147}
+  - {label: "log likelihood", value: -358.51244}
+  - {label: "LR chi2(3)", value: 24.18}

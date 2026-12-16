@@ -1,0 +1,26 @@
+# UCLA OARC "Stata Data Analysis Examples: Negative Binomial Regression" (archived page).
+# Model: nbreg daysabs math i.prog on nb_data.dta (314 obs), NB2 mean dispersion.
+# STATUS: pending - nbreg is not yet translated (expect UNVERIFIED); flips to active when implemented.
+name: ucla_nbreg
+source: "UCLA OARC DAE nbreg page, archived 2017-02-10: https://web.archive.org/web/20170210130459/http://www.ats.ucla.edu/stat/stata/dae/nbreg.htm"
+data:
+  url: "https://stats.idre.ucla.edu/stat/stata/dae/nb_data.dta"
+  filename: nb_data.dta
+stata: |
+  use "nb_data.dta", clear
+  nbreg daysabs math i.prog
+status: pending
+tol: {abs: 0.0001, rel: 0.001}
+expected:
+  - {label: "math coef", value: -0.005993}
+  - {label: "math se", value: 0.0025072}
+  - {label: "2.prog coef", value: -0.44076}
+  - {label: "2.prog se", value: 0.182576}
+  - {label: "3.prog coef", value: -1.278651}
+  - {label: "3.prog se", value: 0.2019811}
+  - {label: "_cons coef", value: 2.615265}
+  - {label: "_cons se", value: 0.1963519}
+  - {label: "/lnalpha coef", value: -0.0321895}
+  - {label: "/lnalpha se", value: 0.1027882}
+  - {label: "alpha", value: 0.9683231}
+  - {label: "LR chi2(3)", value: 61.69}
