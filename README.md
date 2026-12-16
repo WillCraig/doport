@@ -1,2 +1,211 @@
 # doport
-Translate Stata do-files to Python (pandas, statsmodels, pyfixest) and verify results against Stata logs
+
+**Translate Stata `.do` files to runnable Python — and check the numbers against your Stata logs.**
+
+`doport` parses Stata do-files with a real grammar (Lark), translates data-management commands to
+pandas, regressions to statsmodels (and multi-way fixed effects to pyfixest when installed), and
+emits a standalone Python script. `doport check` then runs the translation and diffs every number
+it prints against the numbers in your Stata `.log`/`.smcl` output, reporting a match score such as
+`matched 92/94`.
+
+This is v0.1, aimed first at correctness on common social-science do-files. Anything `doport`
+doesn't fully support is emitted as a clearly marked `# UNVERIFIED` block containing the original
+Stata — it never silently half-translates a command. The support checklist below is the source of
+truth for what works: an item is only checked when tests pass.
+
+## Install
+
+```bash
+pip install doport
+```
+
+Requires Python 3.11+. Optional extras:
+
+- `pip install "doport[fe]"` — pyfixest, for `reghdfe` multi-way fixed effects
+- `pip install "doport[excel]"` — openpyxl, for `import excel`
+- `pip install "doport[all]"` — everything
+
+From source: `pip install -e ".[dev]"` (also installs pytest and the test dependencies).
+
+## Quickstart
+
+```bash
+# Stata -> Python (writes analysis.py beside the do-file by default)
+doport translate analysis.do            # or: doport translate analysis.do -o analysis.py
+
+# Run the translation and score it against the Stata log
+doport check path/to/replication/package/
+```
+
+`translate` prints how many statements were supported vs. left `# UNVERIFIED`. Add `--strict` to
+exit non-zero when anything is unverified.
+
+`check` pairs each `.do` file with a same-stem `.log`/`.smcl` in the same directory, runs the
+translated code in that directory, and compares numbers. Output ends with a line like:
+
+```
+matched 92/94 (97.9%), unverified 3
+```
+
+followed by one line per unmatched number (the log line it came from and the closest Python
+value, if any). Exit codes: `0` = every number matched and nothing unverified; `1` = mismatches
+or unverified statements; `2` = errors (missing files, or no numbers found in the logs). Use
+`--json` for machine-readable output, `--aggregate` to pool all do-files in a directory against
+the directory's log numbers, and `--abs-tol`/`--rel-tol` to adjust matching tolerance.
+
+### How matching works
+
+Numbers are extracted from log **output lines only** (prompt lines starting with `.` or `>` are
+skipped, as are header/footer lines like `opened on`/`closed on`), with SMCL markup stripped and
+thousands separators handled. A log number matches if some not-yet-used Python-output number is
+within `abs_tol + rel_tol × |value|` (defaults: absolute 1.5e-3, relative 1e-3 — generous enough
+for Stata's printed rounding, tight enough to catch real differences). Each Python number can
+match at most one log number.
+
+## Support checklist
+
+Checked = covered by passing tests in `tests/`. Items with notes are **partial**: only the listed
+options/forms work; anything else in that command becomes `# UNVERIFIED` rather than a guess.
+Unchecked items are the visible roadmap.
+
+### Data management
+
+- [x] `use`, `save`, `saveold`, `clear`
+- [x] `import delimited` (common forms), `export delimited`
+- [x] `import excel` (`sheet()`, `firstrow`; needs the `excel` extra) — `cellrange()` not supported
+- [x] `gen` / `replace` (full expression grammar, `if`/`in` qualifiers, `_n`/`_N`)
+- [x] `egen` — `mean`, `sum`/`total`, `count`, `min`, `max`, `median`, `pctile`, `rank`, `group`, `tag`, `rowmean`, `rowsum`/`rowtotal`, `rowmin`, `rowmax`, `rowmiss`, `rowcount`, with `by()`
+- [x] `drop`, `keep` (variable lists, or `if`/`in` forms)
+- [x] `rename` (including `lower`/`upper`)
+- [x] `sort`, `gsort` (descending `-var`)
+- [x] `recode` (numeric ranges and value lists, `gen()`) — `else=` not supported
+- [x] `encode`, `decode` — note: `decode` uses labels from `label define`/`label values` in the do-file; labels stored inside the `.dta` are not read
+- [x] `destring` (`gen()`, `replace`, `ignore()`, `force`), `tostring`
+- [x] `merge` 1:1, 1:m, m:1 (`keepusing()`, `keep()`, `indicator()`)
+- [x] `append` (multiple `using()` files)
+- [x] `collapse` (common functions, `by()`)
+- [x] `reshape long` / `reshape wide` (+ `short` common forms) — existing `j()` variable not supported
+- [x] `duplicates drop` / `tag` / `list` / `report`
+- [x] `preserve` / `restore`
+- [x] `cd`, `label define`/`values`/`data`/`variable` (tracked for `decode`; otherwise no output effect)
+- [x] `set seed` (fixes the NumPy seed), other `set` options ignored as no-ops
+- [ ] `merge` m:m, `update`/`replace` merge options
+- [ ] `mvdecode` / `mvencode`, `contract`, `fillin`, `joinby`
+- [ ] `reshape` with pre-existing `j()` / `by()` forms
+- [ ] Survey design declarations (`svyset`, `svy:` prefix)
+
+### Estimation
+
+- [x] `reg` / `regress` — `i.`/`c.` factor notation, `##` and `#` interactions, collinear variables dropped Stata-style, `nocons`, `level()`
+- [x] `logit`, `probit` (including `offset()`)
+- [x] `ologit`
+- [x] `poisson` (`offset()`, `exposure()`)
+- [x] `areg` (absorb), `reghdfe` (absorb; multi-way FE via pyfixest with the `fe` extra, otherwise a dummy-variable fallback — `dof()`/`savefe` not supported)
+- [x] `xtreg, fe` (partial: fixed effects only, via LSDV; no `re`/`fd`)
+- [x] Standard errors: `robust`, `hc1`/`hc2`/`hc3`, and `cluster()` (single cluster variable) with Stata's small-sample corrections
+- [x] Weights: `aweight`, `fweight` — `pweight` is treated as an analytic weight, so its standard errors are approximate
+- [x] `test`, `testparm` (linear hypotheses)
+- [ ] `ivregress` / `ivreg2`, `nbreg`, `glm`, `mlogit`/`mprobit`, `cloglog`
+- [ ] `sem` / `gsem`, `mixed`, survival models (`stcox`, `streg`)
+- [ ] `xtreg` random effects / first differences, `xtlogit`
+- [ ] `bootstrap:` / `jackknife:` prefixes
+- [ ] `heckman` and other selection models
+
+### Postestimation
+
+- [x] `predict` (`xb`, `pr`, `mu`/`predict`, `residuals`; `outcome(n)` for `ologit`)
+- [x] `margins` (partial: `dydx(var)` for one variable, categorical margins `margins i.var` / `margins c.var`, plain `margins`, and `at(singlevar=(...))`) — `over()`, `subpop()`, multi-variable `at()`, `post` not supported
+- [x] `estimates store` / `restore` / `drop` / `clear`, `eststo` (named, unnamed, `eststo clear`)
+- [ ] `lincom`, `nlcom`, `suest`, `estat`
+- [ ] `margins` with `over()`/`subpop()`/multi-variable `at()`; postestimation after fixed-effects models
+
+### Output
+
+- [x] `summarize` (default statistics and `meanonly`) — `detail`, `level()`, `sepby()` not supported
+- [x] `tabulate` one-way (frequencies, percents, cumulative, `gen()` dummies, `missing`, `nolab`) — two-way cell/row/col percentages and `matsize` tables not supported
+- [x] `count`, `describe` (bare form only), `display`
+- [x] `esttab` / `estout` / `outreg2` — TeX, CSV, and display tables; `keep()`/`drop()` (with wildcards), `b(%fmt)`, `se`, star thresholds, `scalars()`, `mtitles()`, `dec()`, `noconstant`, `append` — `cells()`, Excel/Word styles, `booktabs` styling options beyond display-ignored cosmetics not supported
+- [ ] `putexcel`, `putdocx`, `putpdf`
+- [ ] `estpost` / `estadd` (hence descriptive tables built that way)
+- [ ] Graphs (`twoway`, `histogram`, `graph`, `coefplot`, `marginsplot`, `grstyle`)
+
+### Programming and macros
+
+- [x] Comments (`*`, `//`, `/* */`), `///` line continuations, `#delimit`
+- [x] Locals and globals: literal text, `` `=expr `` evaluation, deletion; dynamic values (`e(N)`, `r(mean)`, `_b[x]`, `_se[x]`) referenced from expressions
+- [x] `foreach` of `varlist`/`namelist`/`numlist`/`local`/string lists (unrolled, so `` i.`v' `` and `` gen `v'2 `` work)
+- [x] `forvalues` (literal ranges unrolled; dynamic bounds become a real Python loop)
+- [x] Block `if (...) { ... }` on scalar conditions
+- [x] Prefixes: `qui`/`quietly`, `cap`/`capture`, `bysort:` (and bare `bysort g:`), `by:` — both colon and colon-less forms
+- [x] `tempvar`, `tempfile`
+- [x] `do` / `run` includes (static filenames, inlined relative to the do-file)
+- [x] Stata command abbreviations (`sum`, `tab`, `g`, `loc`, `glo`, ...)
+- [ ] `program define` / `end` and user programs with `syntax`
+- [ ] `while` loops, `else` blocks
+- [ ] Extended macro functions (`: word count`, `: list`, ...)
+- [ ] `capture` with return-code branching (`_rc`), `mata`
+
+## Validation on real replication packages
+
+Annotated transcripts used by the hand-scoring pilot were not available to us, so these scores use
+explicit, reproducible definitions (reproduce with `python3 scripts/download_fixtures.py`, which
+downloads the packages to a scratch directory and scores doport's output):
+
+- **Synthetic end-to-end fixture** (`tests/fixtures/example/`): `matched 49/49 (100%)`, unverified 0.
+- **NJABRM** ([doi:10.7910/DVN/NJABRM](https://doi.org/10.7910/DVN/NJABRM)): the shipped
+  `codebook.log` is a `summarize *` + `codebook` log, not a log of the replication do-files, so
+  the meaningful fidelity score is the summarize block: doport's `use` + bare `summarize`
+  reproduces **476/476** numbers from the Stata `summ *` table. Running both replication do-files
+  natively (aggregate mode vs. the whole log) matches 814/1515 numbers with 27 unverified
+  statements; the tables do-file translates 50 statements with 17 unverified (`estpost`, `estadd`,
+  `esttab cells()`, interaction `margins`), and the figures do-file 13 with 10 unverified
+  (graph commands).
+- **OEGXOW** ([doi:10.7910/DVN/OEGXOW](https://doi.org/10.7910/DVN/OEGXOW)): this package ships
+  TeX tables, not logs, so generated `.tex` output is scored against the shipped tables
+  (statistical numbers only; LaTeX formatting counts excluded): **74/237 overall** — Table 2:
+  39/57, Table 4: 35/66, Table 1: 0/42, Appendix Tables 1/3: not generated. The Table 2/4
+  coefficients that do generate match the shipped values; the gaps are (a) the authors'
+  `appendmodels` user program, which merges estimates into table columns and is unsupported
+  (this also blocks Table 1 and the appendix tables), (b) the resulting missing N rows, and
+  (c) a crash in Figure 3, where the do-file references `educ` but the shipped panel data names
+  the variable `education` (the same code would error in Stata). 71 statements translated,
+  123 unverified (mostly graph/coefplot/`sem`/program-definition lines, repeated per unrolled
+  loop iteration).
+
+## Limitations
+
+- Generated Python assumes the Stata semantics that commonly matter: missing values compare
+  greater than every number (`. > 5` is true, `. == .` is true, missing in an `if` qualifier is
+  true), robust/clustered standard errors use Stata's corrections, and collinear regressors are
+  dropped. Where Stata and Python genuinely differ (e.g. label handling), the translation follows
+  Stata and notes it inline.
+- `decode` depends on `label define`/`label values` appearing in the do-file; labels stored
+  inside `.dta` files are not carried over.
+- Only single-variable clustering; `vce(cluster a b)` multi-way clustering is not supported.
+- Fixed effects: `reghdfe` uses pyfixest when the `fe` extra is installed, else a
+  dummy-variable fallback that is fine for a few dozen categories but slow/memory-heavy beyond
+  that.
+- Nothing unsupported is ever guessed: the original Stata is preserved in an `# UNVERIFIED`
+  block with the reason, and `pass` keeps the script runnable.
+
+## Optional LLM hook
+
+For statements doport can't translate, you can plug in your own LLM translator hook
+(`doport translate --llm-hook mymodule:my_function`). The hook receives the original Stata and
+its context; whatever Python it returns is inserted under an `# UNVERIFIED (line N): llm-hook`
+marker so machine-generated code is always visually distinct from verified translations. The
+hook is off by default, and no API keys or credentials are read from the repository.
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for how to add a command (parser rule → translator →
+runtime helper → tests → tick the checklist box).
+
+## Prior art and license
+
+doport stands on prior art by others, notably
+[`skranz/stata2r`](https://github.com/skranz/stata2r) and
+[`seanmcraig/stata2r`](https://github.com/seanmcraig/stata2r), which established the
+Stata-to-scientific-Python/R translation approach this project continues. doport is original
+work written for this repository (no GPL code was copied) and is released under the
+[MIT License](LICENSE).

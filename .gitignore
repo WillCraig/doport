@@ -1,0 +1,10 @@
+__pycache__/
+.pytest_cache/
+*.egg-info/
+build/
+dist/
+.venv/
+*.doport.py
+# fixture downloads / scoring scratch (see scripts/download_fixtures.py)
+summary.json
+doport-fixtures/
