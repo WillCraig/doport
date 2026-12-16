@@ -121,6 +121,8 @@ class Translator:
         self.stored_estimates: list[str] = []
         self._est_counter = 0
         self._known_columns: list[str] | None = None
+        self.programs: dict[str, dict] = {}
+        self._program_depth = 0
 
     # -- entry points -----------------------------------------------------
 
@@ -165,9 +167,12 @@ class Translator:
                     ):
                         break
                 fake = Statement("\n".join(s.original() for s in span), stmt.lineno)
-                lines.extend(
-                    self._unverified_lines(fake, "program define is not supported (see roadmap)")
-                )
+                try:
+                    name = self._register_program(stmt.text, span[1:-1] if len(span) > 1 else [])
+                    lines.append(f"# program define {name} (doport inlines calls to it)")
+                    self.supported_linenos.add(stmt.lineno)
+                except Unsupported as exc:
+                    lines.extend(self._unverified_lines(fake, str(exc)))
                 idx = j
                 continue
             try:
@@ -180,6 +185,78 @@ class Translator:
                 lines.extend(self._unverified_lines(stmt, f"{type(exc).__name__}: {exc}"))
             idx += 1
         return lines, len(self.unverified) - before
+
+    # -- user programs (v1: positional/`args` names, inlined at call sites) --
+
+    def _register_program(self, header_text: str, body: list[Statement]) -> str:
+        m = re.match(
+            r"program\s+define\s+([A-Za-z_][\w.]*)\s*(,.*)?$",
+            header_text.strip(),
+            re.IGNORECASE | re.DOTALL,
+        )
+        if not m:
+            raise Unsupported("malformed program define header")
+        if m.group(2):
+            raise Unsupported(
+                f"program define options ({m.group(2).strip()!r}) are not supported"
+            )
+        name = m.group(1).lower()
+        argnames: list[str] = []
+        body = list(body)
+        for s in body:
+            first = (s.header or s.text).strip().split()
+            word = first[0].lower() if first else ""
+            if word in ("exit", "return", "ereturn"):
+                raise Unsupported(f"program {name} uses '{word}', which is not supported")
+            if word == "syntax":
+                raise Unsupported(f"program {name} uses 'syntax', which is not supported")
+            if word == "program":
+                raise Unsupported("nested program define is not supported")
+            if word == "args":
+                if argnames or s is not body[0]:
+                    raise Unsupported("'args' is only supported as the first statement of a program")
+                argnames = (s.text.strip().split()[1:]) if len(s.text.strip().split()) > 1 else []
+                for a in argnames:
+                    if not VAR_RE.match(a):
+                        raise Unsupported(f"bad program argument name {a!r}")
+                body = body[1:]
+                continue
+        self.programs[name] = {"argnames": argnames, "body": body}
+        return name
+
+    @staticmethod
+    def _split_call_args(rest: str) -> list[str]:
+        args = re.findall(r'"[^"]*"|\S+', rest)
+        out = []
+        for a in args:
+            if len(a) >= 2 and a[0] == '"' and a[-1] == '"':
+                a = a[1:-1]
+            out.append(a)
+        return out
+
+    def _call_program(self, name: str, rest: str, stmt: Statement) -> list[str]:
+        if self._program_depth >= 20:
+            raise Unsupported(f"program call nesting too deep at '{name}' (recursion?)")
+        prog = self.programs[name]
+        args = self._split_call_args(rest)
+        saved = dict(self.locals)
+        try:
+            for k in list(self.locals):
+                if k.isdigit() or k in prog["argnames"]:
+                    del self.locals[k]
+            self.locals["0"] = ("str", rest.strip())
+            for i, a in enumerate(args):
+                self.locals[str(i + 1)] = ("str", a)
+            for i, nm in enumerate(prog["argnames"]):
+                self.locals[nm] = ("str", args[i] if i < len(args) else "")
+            self._program_depth += 1
+            try:
+                lines, _ = self._stmts_raw(prog["body"])
+            finally:
+                self._program_depth -= 1
+        finally:
+            self.locals = saved
+        return [f"# program {name} {' '.join(args)} (inlined)".rstrip()] + lines
 
     def _unverified_lines(self, stmt: Statement, reason: str) -> list[str]:
         original = stmt.original()
@@ -320,7 +397,8 @@ class Translator:
         if cmd == "while":
             raise Unsupported("while loops are not supported (see README roadmap)")
         if cmd == "program":
-            raise Unsupported("program define is not supported (see roadmap)")
+            name = self._register_program(header, stmt.body)
+            return [f"# program define {name} (doport inlines calls to it)"]
         raise Unsupported(f"unsupported block command '{words[0]}'")
 
     def _block_foreach(self, header: str, stmt: Statement) -> list[str]:
@@ -499,6 +577,12 @@ class Translator:
                 if c in env:
                     return env[c]
             return ("py", f"_M.get({c!r}, '')")
+        if re.fullmatch(r"\d+", c):
+            # numbered program arguments (`0' = raw arg string, `1'... = args)
+            for env in (self.locals, self.globals):
+                if c in env:
+                    return env[c]
+            return ("str", "")
         raise Unsupported(f"extended macro syntax `{c}' is not supported")
 
     def expand_macros(self, text: str) -> str:
@@ -1190,6 +1274,9 @@ class Translator:
         if not re.fullmatch(r"[a-z_][a-z0-9_]*", canonical):
             raise Unsupported(f"not a command: {cmd_raw!r}")
         method = getattr(self, f"cmd_{canonical}", None)
+        if method is None and cmd_raw in self.programs:
+            rest = text[toks[0].end :].strip()
+            return self._call_program(cmd_raw, rest, stmt)
         if method is None:
             raise Unsupported(f"unsupported command '{cmd_raw}'")
         lines = method(text, toks, stmt)

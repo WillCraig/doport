@@ -80,14 +80,20 @@ doport check tests/fixtures/example/   # synthetic end-to-end fixture: expect 49
 - **Issue first.** Every change starts as a GitHub issue (use the templates). Backlog issues are
   labeled by category (`estimation`, `output`, ...) and risk (`risk:1-2` internal/additive,
   `risk:3` changes existing translation semantics or check scoring).
-- **Small PRs, one issue each**, branch `cursor/<descriptive-name>-0b8d`, body ends with
-  `Closes #N`. Squash-merge.
+- **Small PRs, one issue each**, branch `cursor/<descriptive-name>-0b8d` off `main`, body ends
+  with `Closes #N` (or `Refs #N` while the issue is only partly done, with what's partial
+  spelled out). Squash-merge.
+- **No GitHub stacked PRs.** Branch off `main`, land the PR, then start the next issue, so
+  `main` keeps moving. Stacked PRs refuse the normal merge endpoint and make sequential
+  landing painful.
 - Commits as Will Craig: `24501963+WillCraig@users.noreply.github.com` (already the repo git
   config; don't override).
-- **Merging your own PRs**: merge autonomously only when additive (new commands/handlers that
-  don't alter existing translations), tests + ruff pass, CI green, and the README checklist
-  stays honest. **Leave open for review** anything that changes existing translation semantics
-  or `check` scoring — say so in the PR and in your report.
+- **Merging your own PRs**: an agent may self-merge once tests + ruff pass, CI is green, and
+  the README checklist stays honest — including PRs that change existing output or `check`
+  scoring. **Call out any scoring changes** (tolerances, matching rules, what counts as a
+  match) in the PR body and the final report so Will sees them at a glance. Output-changing
+  PRs should be backed by a cited verified fixture that now passes whenever published Stata
+  output exists to cite.
 - CI is free `ubuntu-latest` only (`.github/workflows/test.yml`): ruff + pytest on 3.11/3.12.
 - Never commit downloaded datasets, generated `.py` translations of external packages, or
   secrets. The LLM hook stays off by default; no API keys in the repo, ever.

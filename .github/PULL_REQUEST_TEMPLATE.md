@@ -1,6 +1,6 @@
 ## What & why
 
-<!-- One issue per PR. Link it: Closes #N -->
+<!-- One issue per PR, branched off main (no GitHub stacked PRs). Link it: Closes #N, or Refs #N if partial -->
 
 ## Checklist honesty
 
@@ -10,8 +10,8 @@
 
 ## Semantics risk
 
-- [ ] Additive only (new commands/handlers; existing translations unchanged) — safe to merge autonomously
-- [ ] Changes existing translation semantics or `check` scoring — **leave open for Will's review** (`risk:3`)
+- [ ] Additive only (new commands/handlers; existing translations unchanged)
+- [ ] Changes existing output or `check` scoring (`risk:3`) — **call out scoring changes explicitly** under "What & why" (tolerances, matching rules, what counts as a match); self-merge is allowed once CI is green and the checklist above stays honest
 
 ## Tests
 
