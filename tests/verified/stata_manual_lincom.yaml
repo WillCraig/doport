@@ -1,0 +1,23 @@
+# Stata 18 [R] lincom manual, Example 1 (regress.dta, N=148): t-distributed
+# lincom after regress. t and p are printed rounded (2dp/3dp) in the manual
+# and are excluded; estimate/SE/CI are printed to 7 digits and checked strict.
+name: stata_manual_lincom
+source: "Stata 18 [R] lincom manual, Example 1: https://www.stata.com/manuals18/rlincom.pdf (dataset https://www.stata-press.com/data/r18/regress.dta)"
+data:
+  url: "https://www.stata-press.com/data/r18/regress.dta"
+  filename: regress.dta
+stata: |
+  use "regress.dta", clear
+  regress y x1 x2 x3
+  lincom x2 - x1
+  lincom 3*x1 + 500*x3
+status: active
+expected:
+  - {label: "lincom x2-x1 est", value: 0.7645682}
+  - {label: "lincom x2-x1 se", value: 0.9950282}
+  - {label: "lincom x2-x1 ci lo", value: -1.20218}
+  - {label: "lincom x2-x1 ci hi", value: 2.731316}
+  - {label: "lincom 3x1+500x3 est", value: 1.301825}
+  - {label: "lincom 3x1+500x3 se", value: 3.396624}
+  - {label: "lincom 3x1+500x3 ci lo", value: -5.411858}
+  - {label: "lincom 3x1+500x3 ci hi", value: 8.015507}

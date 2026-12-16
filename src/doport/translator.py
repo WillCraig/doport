@@ -2922,6 +2922,54 @@ class Translator:
             raise Unsupported("testparm needs variables")
         return [f"_wald_varlist(_last, {terms!r})"]
 
+    @staticmethod
+    def _lincom_coef_name(nm: str):
+        """Normalize a lincom coefficient reference to a stored parameter name.
+
+        Accepts bare names (`x1`, `2.race`, `_cons`), `_b[name]`/`coef[name]`,
+        and an optional single-equation prefix (`[eq]name`). Returns None for
+        anything that is not a plain coefficient reference (nonlinear terms).
+        """
+        text = nm.strip()
+        m = re.fullmatch(r"(?:_b|coef)\[(.+)\]", text)
+        if m:
+            text = m.group(1).strip()
+        m = re.fullmatch(r"\[[^\]]+\](.+)", text)
+        if m:
+            text = m.group(1).strip()
+        if re.fullmatch(r"[A-Za-z0-9_.#]+", text) and re.search(r"[A-Za-z_]", text):
+            return text
+        return None
+
+    def cmd_lincom(self, text, toks, stmt):
+        body, options = self._body_and_options(text, toks)
+        self._check_options(options, {"or", "irr", "level", "df"})
+        if "or" in options and "irr" in options:
+            raise Unsupported("lincom or and irr are mutually exclusive")
+        try:
+            level = float(str(options["level"]).strip()) if "level" in options else 95.0
+        except Exception:
+            raise Unsupported("lincom level() needs a number")
+        if not 0.0 < level < 100.0:
+            raise Unsupported("lincom level() must be in (0, 100)")
+        df_opt = None
+        if "df" in options:
+            try:
+                df_opt = float(str(options["df"]).strip())
+            except Exception:
+                raise Unsupported("lincom df() needs a number")
+        coefmap = {}
+        for nm, cf in self._parse_linear_combo(body).items():
+            key = self._lincom_coef_name(nm)
+            if key is None:
+                raise Unsupported(f"lincom term {nm!r} is not a coefficient reference")
+            coefmap[key] = coefmap.get(key, 0.0) + cf
+        coefmap = {k: v for k, v in coefmap.items() if v != 0.0}
+        if not coefmap:
+            raise Unsupported("lincom needs a linear combination of coefficients")
+        transform = "or" if "or" in options else ("irr" if "irr" in options else None)
+        return [f"_lincom(_last, {coefmap!r}, {transform!r}, level={level!r}, df={df_opt!r})"]
+
     # -- estimates / tables -------------------------------------------------------
 
     def cmd_estimates(self, text, toks, stmt):

@@ -2141,6 +2141,61 @@ def _wald_test(res, constraints):
     return chi2
 
 
+def _lincom(res, coefmap, transform=None, level=95, df=None):
+    names = list(res["params"].index)
+    c = np.zeros(len(names))
+    for nm, cf in coefmap.items():
+        if nm not in names:
+            raise ValueError(f"lincom: {nm} is not identified in the last model")
+        c[names.index(nm)] += float(cf)
+    b = res["params"].reindex(names).to_numpy(dtype=float)
+    V = res["cov"].reindex(index=names, columns=names).to_numpy(dtype=float)
+    est = float(c @ b)
+    var = float(c @ V @ c)
+    se = float(np.sqrt(var)) if var > 0 else np.nan
+    alpha = 1.0 - float(level) / 100.0
+    if df is not None:
+        dist, crit_df = "t", float(df)
+    elif res.get("family") == "ols":
+        dist, crit_df = "t", max(float(res.get("df_resid") or 1), 1.0)
+    else:
+        dist, crit_df = "z", None
+    stat = est / se if se and not np.isnan(se) else np.nan
+    if dist == "t":
+        pv = float(2 * _stats.t.sf(abs(stat), crit_df))
+        crit = float(_stats.t.ppf(1 - alpha / 2, crit_df))
+        stat_word, p_word = "t", "P>|t|"
+    else:
+        pv = float(2 * _stats.norm.sf(abs(stat)))
+        crit = float(_stats.norm.ppf(1 - alpha / 2))
+        stat_word, p_word = "z", "P>|z|"
+    lo, hi = est - crit * se, est + crit * se
+    if transform:
+        d_est = float(np.exp(est))
+        d_se, d_lo, d_hi = d_est * se, float(np.exp(lo)), float(np.exp(hi))
+        coef_word = "Odds ratio" if transform == "or" else "Incidence-rate ratio"
+    else:
+        d_est, d_se, d_lo, d_hi = est, se, lo, hi
+        coef_word = "Coefficient"
+    parts = []
+    for i, (nm, cf) in enumerate(coefmap.items()):
+        term = nm if abs(cf) == 1.0 else f"{abs(cf):g}*{nm}"
+        if i == 0:
+            parts.append(("- " if cf < 0 else "") + term)
+        else:
+            parts.append((" - " if cf < 0 else " + ") + term)
+    print(f"( 1)  {''.join(parts)} = 0")
+    print(
+        f"{res.get('yvar', '')}  {coef_word}  Std. err.  {stat_word}  {p_word}"
+        f"  [{float(level):.0f}% Conf. Interval]"
+    )
+    print(
+        f"(1)  {_fmt_num(d_est)}  {_fmt_num(d_se)}  {_fmt_num(stat)}"
+        f"  {_fmt_num(pv)}  {_fmt_num(d_lo)}  {_fmt_num(d_hi)}"
+    )
+    return {"estimate": est, "se": se, "stat": stat, "pvalue": pv, "ci": (lo, hi), "transform": transform}
+
+
 def _margins_sample(res, mask=None):
     if mask is None:
         return res["sample"].copy()
