@@ -2184,47 +2184,93 @@ class Translator:
             raise Unsupported("collapse needs variables")
         return [f"df = _collapse(df, {byvars!r}, {specs!r})"]
 
+    def _reshape_j_spec(self, raw, string):
+        parts = self._split_ws_top(str(raw))
+        if not parts:
+            raise Unsupported("reshape j() needs a variable name")
+        varname = self._require_plain_var(parts[0].strip().strip('"'))
+        values = []
+        for p in parts[1:]:
+            p = p.strip()
+            if string:
+                values.append(p.strip('"'))
+                continue
+            m = re.fullmatch(r"(-?\d+(?:\.\d+)?)(?:-(-?\d+(?:\.\d+)?))?", p)
+            if not m:
+                raise Unsupported(f"reshape j() value {p!r} is not supported")
+            lo = float(m.group(1))
+            if m.group(2) is None:
+                values.append(int(lo) if lo == int(lo) else lo)
+            else:
+                hi = float(m.group(2))
+                if hi - lo > 100000:
+                    raise Unsupported("reshape j() value range is too wide")
+                k = lo
+                while k <= hi + 1e-9:
+                    values.append(int(k) if k == int(k) else k)
+                    k += 1
+        return varname, (values if values else None)
+
+    def _reshape_stubs(self, rest):
+        ivars = None
+        gm = re.search(r"(?<![A-Za-z0-9_])i\s*\(([^)]*)\)", rest)
+        tail = rest
+        if gm:
+            ivars = [self._require_plain_var(v) for v in self._var_tokens(gm.group(1))]
+            tail = rest[: gm.start()] + " " + rest[gm.end() :]
+        stubs = []
+        for tok in tail.split():
+            if tok in ("if", "in"):
+                raise Unsupported("reshape if/in qualifiers are not supported")
+            if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_@]*", tok) or tok.count("@") > 1:
+                raise Unsupported(f"reshape stub {tok!r} is not supported")
+            stubs.append(tok)
+        if not stubs:
+            raise Unsupported("reshape needs a stub")
+        return stubs, ivars
+
     def cmd_reshape(self, text, toks, stmt):
         body, options = self._body_and_options(text, toks)
         words = body.strip().split(None, 1)
         if not words:
-            raise Unsupported("reshape needs long/short")
+            raise Unsupported("reshape needs long/wide")
         kind = words[0].lower()
         rest = words[1] if len(words) > 1 else ""
-        if kind == "long":
-            # stub is first token; i(...) / j(...) groups may follow
-            rtoks = lex_statement(rest)
-            if not rtoks:
-                raise Unsupported("reshape long needs a stub")
-            stub = rest[rtoks[0].start : rtoks[0].end]
-            self._require_plain_var(stub)
-            idvars = None
-            tail = rest[rtoks[0].end :]
-            for mname in ("i", "j"):
-                gm = re.search(rf"(?<![A-Za-z0-9_]){mname}\s*\(([^)]*)\)", tail)
-                if gm:
-                    if mname == "j":
-                        raise Unsupported("reshape long with existing j() variable is not supported")
-                    idvars = self._var_tokens(gm.group(1))
-            self._check_options(options, {"j", "string", "underscore", "i"})
-            if "j" not in options:
-                raise Unsupported("reshape long needs j(newvar)")
-            jvar = self._require_plain_var(str(options["j"]).strip().strip('"'))
-            if "i" in options and idvars is None:
-                idvars = self._var_tokens(str(options["i"]))
-            return [f"df = _reshape_long(df, {stub!r}, {jvar!r}, {idvars!r})"]
-        if kind in ("short", "wide"):
-            rtoks = lex_statement(rest)
-            if not rtoks:
-                raise Unsupported("reshape wide/short needs a stub")
-            stub = rest[rtoks[0].start : rtoks[0].end]
-            self._require_plain_var(stub)
-            self._check_options(options, {"i", "j", "string"})
+        if kind in ("long", "wide", "short"):
+            if not rest.strip():
+                if options:
+                    raise Unsupported("bare reshape long/wide takes no options")
+                if kind == "short":
+                    raise Unsupported("reshape short without arguments is not supported")
+                return [f"df = _reshape_revert({kind!r})"]
+            stubs, tail_ivars = self._reshape_stubs(rest)
+            if "favor" in options:
+                raise Unsupported("reshape favor() is not supported")
+            string_flag = "string" in options
+            if kind == "long":
+                self._check_options(options, {"i", "j", "string", "underscore", "favor"})
+                ivars = tail_ivars
+                if "i" in options:
+                    ivars = [self._require_plain_var(v) for v in self._var_tokens(str(options["i"]))]
+                if not ivars:
+                    raise Unsupported("reshape long needs i()")
+                if "j" in options:
+                    jvar, jvalues = self._reshape_j_spec(options["j"], string_flag)
+                else:
+                    jvar, jvalues = "j", None
+                return [
+                    f"df = _reshape_long(df, {stubs!r}, {ivars!r}, {jvar!r}, "
+                    f"jvalues={jvalues!r}, string={string_flag!r}, underscore={'underscore' in options!r})"
+                ]
+            self._check_options(options, {"i", "j", "string", "favor"})
             if "i" not in options or "j" not in options:
-                raise Unsupported("reshape short needs i() and j()")
-            ivars = self._var_tokens(str(options["i"]))
-            jvar = self._require_plain_var(str(options["j"]).strip().strip('"'))
-            return [f"df = _reshape_short(df, {stub!r}, {ivars!r}, {jvar!r})"]
+                raise Unsupported("reshape wide/short needs i() and j()")
+            ivars = [self._require_plain_var(v) for v in self._var_tokens(str(options["i"]))]
+            jvar, jvalues = self._reshape_j_spec(options["j"], string_flag)
+            return [
+                f"df = _reshape_wide(df, {stubs!r}, {ivars!r}, {jvar!r}, "
+                f"jvalues={jvalues!r}, string={string_flag!r})"
+            ]
         raise Unsupported(f"reshape {kind} is not supported")
 
     def cmd_sort(self, text, toks, stmt):

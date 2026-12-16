@@ -1,0 +1,29 @@
+# Stata manual [D] reshape, Example 7 (p.13): wide -> long with an @ stub and
+# a second stub family: reshape long inc@r ue, i(id) j(year) on reshape3.dta.
+# Expected values are the manual's `. list, sep(3)` output after the reshape
+# (9 rows: id/year/sex/incr/ue); row numbers and repeated 0/1 cells excluded
+# where they would only duplicate a value already listed.
+name: stata_manual_reshape_long
+source: "Stata 18 [D] reshape manual, Example 7 (p.13): https://www.stata.com/manuals18/dreshape.pdf (data: https://www.stata-press.com/data/r18/reshape3.dta)"
+data:
+  url: "https://www.stata-press.com/data/r18/reshape3.dta"
+  filename: reshape3.dta
+stata: |
+  use "reshape3.dta", clear
+  reshape long inc@r ue, i(id) j(year)
+  list
+status: active
+expected:
+  - {label: "id 3", value: 3}
+  - {label: "year 80", value: 80}
+  - {label: "year 81", value: 81}
+  - {label: "year 82", value: 82}
+  - {label: "incr 5000", value: 5000}
+  - {label: "incr 5500", value: 5500}
+  - {label: "incr 6000", value: 6000}
+  - {label: "incr 2200", value: 2200}
+  - {label: "incr 3300", value: 3300}
+  - {label: "incr 3000", value: 3000}
+  - {label: "incr 2000 (first)", value: 2000}
+  - {label: "incr 2000 (second)", value: 2000}
+  - {label: "incr 1000", value: 1000}
