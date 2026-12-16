@@ -1612,9 +1612,17 @@ def _expand_terms(dframe, specs, levels_store=None):
             parts = []
             for comp in comps:
                 if comp[0] == "c":
-                    parts.append([(comp[1], dframe[comp[1]].astype(float), False)])
+                    # Stata interaction names keep the c. prefix on
+                    # continuous components (e.g. 1.z#c.x, c.age#c.age)
+                    parts.append([(f"c.{comp[1]}", dframe[comp[1]].astype(float), False)])
                 else:
                     parts.append(_comp_columns(dframe, comp, True, levels_store))
+            # Stata names interactions with factor components first,
+            # regardless of written order (c.x##i.z -> 1.z#c.x).
+            parts = [
+                parts[j]
+                for j in sorted(range(len(parts)), key=lambda j: 0 if comps[j][0] != "c" else 1)
+            ]
             # cartesian product
             combos = [([], 1.0, False)]
             # build iteratively
@@ -3366,6 +3374,8 @@ def _esttab(models, names, path=None, options=None):
     fmt_se = options.get("se_fmt", "%.4g")
     stars = options.get("star") or []
     scalars = options.get("scalars") or []
+    if not scalars and not options.get("noobs"):
+        scalars = [("N", "N")]  # esttab's default scalar row
     mtitles = options.get("mtitles") or []
     style = options.get("style") or ""
     append_mode = options.get("append", False)
@@ -3381,6 +3391,15 @@ def _esttab(models, names, path=None, options=None):
             if key in d:
                 return d[key]
         return _e_from(res).get(key)
+
+    def _scalar_str(v):
+        if isinstance(v, str):
+            return v
+        if v is None:
+            return ""
+        if isinstance(v, float) and float(v).is_integer():
+            return str(int(v))
+        return _fmt_coef(v, fmt_b)
 
     def _allowed(nm):
         if noconstant and nm == "_cons":
@@ -3423,10 +3442,10 @@ def _esttab(models, names, path=None, options=None):
                 lines.append(" & ".join(row) + r" \\")
         for sc in scalars:
             label, key = (str(sc), str(sc)) if isinstance(sc, str) else (str(sc[0]), str(sc[1]))
-            row = [label]
+            row = [r"\(N\)" if label == "N" else label]
             for res in sel:
                 v = _scalar_val(res, key)
-                row.append(str(v) if isinstance(v, str) else (_fmt_coef(v, fmt_b) if v is not None else ""))
+                row.append(_scalar_str(v))
             lines.append(" & ".join(row) + r" \\")
         lines.append(r"\bottomrule")
         lines.append(r"\end{tabular}")
@@ -3451,7 +3470,7 @@ def _esttab(models, names, path=None, options=None):
             row = [label]
             for res in sel:
                 v = _scalar_val(res, key)
-                row.append(str(v) if isinstance(v, str) else (_fmt_coef(v, fmt_b) if v is not None else ""))
+                row.append(_scalar_str(v))
             lines.append(",".join(row))
         mode = "a" if append_mode else "w"
         with open(_stata_path(path), mode, encoding="utf-8") as fh:
@@ -3473,7 +3492,7 @@ def _esttab(models, names, path=None, options=None):
         row = [label]
         for res in sel:
             v = _scalar_val(res, key)
-            row.append(str(v) if isinstance(v, str) else (_fmt_coef(v, fmt_b) if v is not None else ""))
+            row.append(_scalar_str(v))
         print(" ".join(row))
     return lines
 

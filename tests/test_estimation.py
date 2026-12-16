@@ -71,7 +71,7 @@ def test_factor_interactions_and_collinearity(tmp_path):
     )
     assert res.unverified_count == 0
     params = ns["_last"]["params"]
-    assert "x#z" in params
+    assert "c.x#c.z" in params
     assert "x2" not in params  # dropped as collinear
     assert "x2" in ns["_last"]["dropped"]
     ns2, _, _ = exec_do(
@@ -81,7 +81,7 @@ def test_factor_interactions_and_collinearity(tmp_path):
     )
     names = list(ns2["_last"]["params"].index)
     # mains (2 dummies + x) + interactions for non-base levels (2) + const
-    assert names == ["2.g", "3.g", "x", "2.g#x", "3.g#x", "_cons"]
+    assert names == ["2.g", "3.g", "x", "2.g#c.x", "3.g#c.x", "_cons"]
 
 
 def test_logit_probit_poisson_ologit(tmp_path):
@@ -294,3 +294,64 @@ def test_esttab_star_strictest_threshold_wins(tmp_path):
     tex = (tmp_path / "tab.tex").read_text()
     # x is highly significant in est_df (p << 0.001): strictest symbol wins
     assert "***" in tex
+
+
+def test_interaction_name_factor_first(tmp_path):
+    # Stata canonicalizes c.x##i.z to 1.z#c.x (factor component first),
+    # regardless of written order.
+    rng = np.random.default_rng(5)
+    n = 200
+    df = pd.DataFrame(
+        {
+            "dv": rng.normal(size=n),
+            "x": rng.normal(size=n),
+            "z": rng.integers(0, 2, n).astype(float),
+            "c": rng.normal(size=n),
+        }
+    )
+    src = 'use "in.dta", clear\nreg dv c.x##i.z c\n'
+    ns, _, res = exec_do(tmp_path, src, dataframes={"in.dta": df})
+    assert res.unverified_count == 0
+    names = list(ns["_estimates"]["__last__"]["params"].index)
+    assert "1.z#c.x" in names
+    assert "c.x#1.z" not in names and "x#1.z" not in names
+
+
+def test_esttab_default_n_row(tmp_path):
+    df = est_df()
+    ns, out, res = exec_do(
+        tmp_path,
+        "use \"in.dta\", clear\n"
+        "eststo m1: reg y x\n"
+        "esttab m1 using \"tab.tex\", replace se\n"
+        "esttab m1 using \"tab2.tex\", replace se noobs\n",
+        dataframes={"in.dta": df},
+    )
+    assert res.unverified_count == 0
+    n_cc = int(df.dropna(subset=["y", "x"]).shape[0])
+    tex = (tmp_path / "tab.tex").read_text()
+    assert r"\(N\)" in tex
+    assert f" & {n_cc} " in tex or f"& {n_cc}" in tex
+    tex2 = (tmp_path / "tab2.tex").read_text()
+    assert r"\(N\)" not in tex2
+
+
+def test_esttab_keep_interaction_wildcard(tmp_path):
+    rng = np.random.default_rng(5)
+    n = 200
+    df = pd.DataFrame(
+        {
+            "dv": rng.normal(size=n),
+            "x": rng.normal(size=n),
+            "z": rng.integers(0, 2, n).astype(float),
+        }
+    )
+    src = (
+        'use "in.dta", clear\n'
+        "eststo m1: reg dv c.x##i.z\n"
+        "esttab m1 using \"tab.tex\", replace keep(x 1.z *1.z#c.x*)\n"
+    )
+    ns, out, res = exec_do(tmp_path, src, dataframes={"in.dta": df})
+    assert res.unverified_count == 0
+    tex = (tmp_path / "tab.tex").read_text()
+    assert "1.z#c.x" in tex

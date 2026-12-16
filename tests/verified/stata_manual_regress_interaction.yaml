@@ -1,0 +1,23 @@
+# Stata 18 [R] regress manual, Example 7 (p.14): regress ln_wage age
+# c.age#c.age tenure on regsmpl.dta (N=28,101). Locks the Stata
+# interaction coefficient name c.age#c.age (continuous components keep
+# the c. prefix inside interaction names). t/p/R2 printed rounded in
+# the manual and are excluded.
+name: stata_manual_regress_interaction
+source: "Stata 18 [R] regress manual, Example 7: https://www.stata.com/manuals18/rregress.pdf (dataset https://www.stata-press.com/data/r18/regsmpl.dta)"
+data:
+  url: "https://www.stata-press.com/data/r18/regsmpl.dta"
+  filename: regsmpl.dta
+stata: |
+  use "regsmpl.dta", clear
+  regress ln_wage age c.age#c.age tenure
+status: active
+expected:
+  - {label: "age coef", value: 0.0752172}
+  - {label: "age se", value: 0.0034736}
+  - {label: "c.age#c.age coef", value: -0.0010851}
+  - {label: "c.age#c.age se", value: 0.0000575}
+  - {label: "tenure coef", value: 0.0390877}
+  - {label: "tenure se", value: 0.0007743}
+  - {label: "_cons coef", value: 0.3339821}
+  - {label: "_cons se", value: 0.0504413}

@@ -3926,6 +3926,8 @@ class Translator:
             opts["se"] = False
         if "noconstant" in options:
             opts["noconstant"] = True
+        if "noobs" in options:
+            opts["noobs"] = True
         # star levels
         star_raw = options.get("star", options.get("starlevels"))
         if star_raw is not None and star_raw is not True:
