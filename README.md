@@ -116,7 +116,7 @@ Unchecked items are the visible roadmap.
 - [x] `predict` (`xb`, `pr`, `mu`/`predict`, `residuals`; `outcome(n)` for `ologit`)
 - [x] `margins` (partial: `dydx(var)` for one variable, categorical margins `margins i.var` / `margins c.var`, interaction cells `margins a#b`/`a##b`, multiple varlist terms, bare `margins`, `at(...)` single/multi-variable incl. numlist ranges and `(mean)`/`(median)`/`(pN)` statistic forms, `atmeans`, `subpop()` as an if-style qualifier, `over()` single variable) — `post`, `predict()`, `vce(unconditional)` not supported
 - [x] `estimates store` / `restore` / `drop` / `clear`, `eststo` (named, unnamed, `eststo clear`)
-- [x] `lincom` (linear combinations of coefficients — bare names, `_b[]`/`coef[]`, factor levels; `or`/`irr` display transforms, `level()`, `df()`; nonlinear expressions unsupported), `nlcom`, `suest`, `estat` pending
+- [x] `lincom` (linear combinations of coefficients — bare names, `_b[]`/`coef[]`, factor levels; `or`/`irr` display transforms, `level()`, `df()`; nonlinear expressions unsupported), `nlcom` (nonlinear combinations via the delta method — single/multiple named or block-named expressions, `_b[...]`/`coef[...]` references, common functions (`exp`, `ln`/`log`, `sqrt`, `abs`, `normal`, `min`/`max`, ...), `level()`/`df()`/`eform`/`noheader`, `post` with bare redisplay and `r(b)`/`r(V)` storage; multi-equation `_b[eq:coef]` not supported), `suest`, `estat` pending
 - [ ] postestimation after fixed-effects models (`margins` after `areg`/`reghdfe`/`xtreg, fe`)
 
 ### Output

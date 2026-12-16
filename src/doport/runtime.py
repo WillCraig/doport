@@ -1392,11 +1392,17 @@ def _mat_set_colnames(name, names_str):
     return _matrices[name]
 
 
-def _mat_list(name):
-    A, rn, cn = _mat_get(name)
-    print(f"{name}[{A.shape[0]},{A.shape[1]}]")
+def _mat_list_src(val, label):
+    if val is None:
+        raise ValueError(f"matrix {label} not found")
+    A, rn, cn = val
+    print(f"{label}[{A.shape[0]},{A.shape[1]}]")
     for i in range(A.shape[0]):
         print(" ".join(_fmt_num(v) for v in A[i]))
+
+
+def _mat_list(name):
+    _mat_list_src(_mat_get(name), name)
 
 
 def _confirm_matrix(name):
@@ -3731,6 +3737,128 @@ def _lincom(res, coefmap, transform=None, level=95, df=None):
         f"  {_fmt_num(pv)}  {_fmt_num(d_lo)}  {_fmt_num(d_hi)}"
     )
     return {"estimate": est, "se": se, "stat": stat, "pvalue": pv, "ci": (lo, hi), "transform": transform}
+
+
+def _print_nlcom(res, level=None, eform=None, noheader=False, header_labels=True):
+    if not noheader and header_labels:
+        for nm, txt in res.get("nl_labels") or []:
+            if txt:
+                print(f"{nm}: {txt}")
+    print(res.get("yvar") or "")
+    lvl = float(level) if level is not None else float(res.get("level", 95))
+    use_eform = bool(res.get("nl_eform")) if eform is None else bool(eform)
+    alpha = 1.0 - lvl / 100.0
+    dfv = res.get("nl_df")
+    if dfv is not None:
+        crit = float(_stats.t.ppf(1 - alpha / 2, float(dfv)))
+        stat_word, p_word = "t", "P>|t|"
+    else:
+        crit = float(_stats.norm.ppf(1 - alpha / 2))
+        stat_word, p_word = "z", "P>|z|"
+    print(f"Coef. Std. Err. {stat_word} {p_word} [{lvl:.0f}% Conf. Interval]")
+    for nm in res["params"].index:
+        coef = float(res["params"][nm])
+        se = float(res["bse"][nm]) if nm in res.get("bse", {}) else np.nan
+        tv = float(res["tvalues"][nm]) if nm in res.get("tvalues", {}) else np.nan
+        pv = float(res["pvalues"][nm]) if nm in res.get("pvalues", {}) else np.nan
+        if use_eform:
+            print(
+                f"{nm} {_fmt_num(float(np.exp(coef)))} {_fmt_num(float(np.exp(coef) * se))}"
+                f" {_fmt_num(tv)} {_fmt_num(pv)}"
+                f" {_fmt_num(float(np.exp(coef - crit * se)))} {_fmt_num(float(np.exp(coef + crit * se)))}"
+            )
+        else:
+            print(
+                f"{nm} {_fmt_num(coef)} {_fmt_num(se)} {_fmt_num(tv)} {_fmt_num(pv)}"
+                f" {_fmt_num(coef - crit * se)} {_fmt_num(coef + crit * se)}"
+            )
+
+
+def _nlcom(specs, level=95, df=None, eform=False, post=False, noheader=False):
+    """nlcom: delta-method nonlinear combinations of e(b).
+
+    specs is a list of (name, expression text, callable) where the
+    callable maps a coefficient-name dict to the transformed value.
+    Gradients are central differences (Stata likewise differentiates
+    numerically; its iterate() step search is not replicated). z-based
+    inference by default, t when df() is given -- matching Stata.
+    """
+    res0 = globals().get("_last")
+    if not res0 or "params" not in res0 or len(res0["params"]) == 0:
+        raise ValueError("nlcom: no estimates available")
+    names = [str(c) for c in res0["params"].index]
+    bvals = res0["params"].reindex(names).astype(float)
+    V = res0["cov"].reindex(index=names, columns=names).to_numpy(dtype=float)
+    Bd = {nm: float(bvals[nm]) for nm in names}
+    labels = []
+    ests = []
+    grads = []
+    for nm, txt, f in specs:
+        labels.append((nm, txt))
+        ests.append(float(f(Bd)))
+        g = np.zeros(len(names))
+        for j, cn in enumerate(names):
+            bj = Bd[cn]
+            h = 1e-6 * (1.0 + abs(bj))
+            bp = dict(Bd)
+            bp[cn] = bj + h
+            bm = dict(Bd)
+            bm[cn] = bj - h
+            g[j] = (float(f(bp)) - float(f(bm))) / (2.0 * h)
+        grads.append(g)
+    ests_arr = np.array(ests, dtype=float)
+    G = np.array(grads) if grads else np.zeros((0, len(names)))
+    Vest = G @ V @ G.T if grads else np.zeros((0, 0))
+    ses = np.sqrt(np.maximum(np.diag(Vest), 0.0)) if len(ests) else np.zeros(0)
+    stats = ests_arr / np.where(ses > 0, ses, np.nan)
+    if df is not None:
+        pvs = 2 * _stats.t.sf(np.abs(stats), float(df))
+    else:
+        pvs = 2 * _stats.norm.sf(np.abs(stats))
+    lbl_names = [nm for nm, _ in labels]
+    yvar = res0.get("yvar")
+    res = {
+        "params": pd.Series(ests_arr, index=lbl_names),
+        "bse": pd.Series(ses, index=lbl_names),
+        "tvalues": pd.Series(stats, index=lbl_names),
+        "pvalues": pd.Series(pvs, index=lbl_names),
+        "cov": pd.DataFrame(Vest, index=lbl_names, columns=lbl_names),
+        "nobs": res0.get("nobs"),
+        "df_resid": res0.get("df_resid", 0),
+        "r2": None,
+        "family": "nlcom",
+        "cmd_name": "nlcom",
+        "yvar": yvar,
+        "specs": [],
+        "levels": {},
+        "fe_vars": [],
+        "add_const": False,
+        "dropped": [],
+        "sample": res0.get("sample"),
+        "sample_index": res0.get("sample_index", []),
+        "fitted_sample": None,
+        "cluster_var": None,
+        "vce": res0.get("vce", "unadjusted"),
+        "level": level,
+        "llf": None,
+        "f_stat": None,
+        "llr": None,
+        "wald": None,
+        "nl_labels": labels,
+        "nl_eform": bool(eform),
+        "nl_df": df,
+        "scalars": {},
+    }
+    globals()["_r"] = {
+        "b": (ests_arr.reshape(1, -1), [yvar or ""], list(lbl_names)),
+        "V": (Vest, list(lbl_names), list(lbl_names)),
+    }
+    if post:
+        globals()["_last"] = res
+        globals()["_estimates"]["__last__"] = res
+        globals()["_e"] = _e_from(res)
+    _print_nlcom(res, noheader=noheader)
+    return res
 
 
 def _margins_sample(res, mask=None):
