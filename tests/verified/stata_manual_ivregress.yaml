@@ -1,0 +1,22 @@
+# Stata manual [R] ivregress, Example 1: 2SLS (Stata 18 manual, p.7).
+# Model: ivregress 2sls rent pcturban (hsngval = faminc i.region) on hsng.dta (50 obs).
+# STATUS: pending - ivregress is not yet translated (expect UNVERIFIED); flips when implemented.
+name: stata_manual_ivregress
+source: "Stata 18 [R] ivregress manual, Example 1 (p.7): https://www.stata.com/manuals18/rivregress.pdf (data: https://www.stata-press.com/data/r18/hsng.dta)"
+data:
+  url: "https://www.stata-press.com/data/r18/hsng.dta"
+  filename: hsng.dta
+stata: |
+  use "hsng.dta", clear
+  ivregress 2sls rent pcturban (hsngval = faminc i.region)
+status: pending
+tol: {abs: 0.0001, rel: 0.001}
+expected:
+  - {label: "hsngval coef", value: 0.0022398}
+  - {label: "hsngval se", value: 0.0003284}
+  - {label: "pcturban coef", value: 0.081516}
+  - {label: "pcturban se", value: 0.2987652}
+  - {label: "_cons coef", value: 120.7065}
+  - {label: "_cons se", value: 15.22839}
+  - {label: "R-squared", value: 0.5989}
+  - {label: "Wald chi2(2)", value: 90.76}

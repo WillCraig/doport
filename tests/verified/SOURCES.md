@@ -1,0 +1,32 @@
+# Verified examples corpus — sources
+
+Every expected number in this directory comes from **published Stata output** listed below.
+No expected value is invented: each was copied from the cited output (and, for the UCLA
+pages, machine-checked to appear verbatim in the source text). Data files are **not**
+committed; the harness downloads them on demand from the URLs in each YAML fixture.
+Fixtures store only the small expected-number tables, with citations.
+
+| Fixture | Published output source | Data (download-on-demand) | Status |
+|---|---|---|---|
+| `ucla_logit.yaml` | UCLA OARC DAE *Logistic Regression*, archived 2017-02-10: https://web.archive.org/web/20170210084551/http://www.ats.ucla.edu/stat/stata/dae/logit.htm (model table: `logit admit gre gpa i.rank`, N=400) | `binary.dta` from https://stats.idre.ucla.edu/stat/stata/dae/binary.dta (UCLA) | active |
+| `ucla_probit.yaml` | UCLA OARC DAE *Probit Regression*, archived 2017-02-10: https://web.archive.org/web/20170210050650/http://www.ats.ucla.edu/stat/stata/dae/probit.htm (`probit admit gre gpa i.rank`) | same `binary.dta` | active |
+| `ucla_ologit.yaml` | UCLA OARC DAE *Ordered Logistic Regression*, archived 2017-02-10: https://web.archive.org/web/20170210093646/http://www.ats.ucla.edu/stat/stata/dae/ologit.htm (`ologit apply i.pared i.public gpa`) | `ologit.dta` from https://stats.idre.ucla.edu/stat/data/ologit.dta (UCLA) | active |
+| `ucla_nbreg.yaml` | UCLA OARC DAE *Negative Binomial Regression*, archived 2017-02-10: https://web.archive.org/web/20170210130459/http://www.ats.ucla.edu/stat/stata/dae/nbreg.htm (`nbreg daysabs math i.prog`, LR chi2(3)=61.69) | `nb_data.dta` from https://stats.idre.ucla.edu/stat/stata/dae/nb_data.dta (UCLA) | **pending** — `nbreg` untranslated (xfail strict until implemented) |
+| `stata_manual_xtreg_fe.yaml` | Stata 18 [XT] `xtreg` manual, Example 2 (p.18): https://www.stata.com/manuals18/xtxtreg.pdf (`xtreg ln_w ... , fe` on nlswork; grade & 2.race printed as omitted) | `nlswork.dta` from https://www.stata-press.com/data/r18/nlswork.dta (Stata Press) | active (requires pyfixest; SE tol 2% rel — see fixture comment; `_cons` excluded, normalization-dependent) |
+| `stata_manual_ivregress.yaml` | Stata 18 [R] `ivregress` manual, Example 1 (p.7): https://www.stata.com/manuals18/rivregress.pdf (`ivregress 2sls rent pcturban (hsngval = faminc i.region)`, R²=0.5989) | `hsng.dta` from https://www.stata-press.com/data/r18/hsng.dta (Stata Press) | **pending** — `ivregress` untranslated (xfail strict until implemented) |
+| `njabrm_summarize.yaml` | NJABRM replication package, doi:10.7910/DVN/NJABRM — `codebook.log` is a real Stata log; `. summ *` table gives mean/SD/min/max for 83 variables (332 numbers; Obs excluded). Log: https://dataverse.harvard.edu/api/access/datafile/7458447 | `breaks_paper_replication_data.tab` (file 7458446) from Harvard Dataverse, converted to `.dta` by the harness mirroring `scripts/download_fixtures.py` | active |
+
+Notes:
+
+- UCLA OARC pages moved; the original DAE pages now return a redirect stub, so citations use
+  the nearest 2017 Web Archive snapshots (the output tables are unchanged). The `.dta` files
+  are still served live by UCLA (`stats.idre.ucla.edu`), and their columns match the archived
+  pages (verified 2026-12-16: `binary.dta` = admit/gre/gpa/rank, 400 obs).
+- Stata manual PDFs are © StataCorp; only the small numeric results needed for tests are
+  recorded here, with citation, per the project's testing needs. Datasets are Stata Press
+  sample data, downloaded not redistributed.
+- NJABRM data/log are from the authors' public Dataverse replication package (cited above);
+  only the extracted summary statistics are stored.
+- `status: pending` fixtures run as `xfail(strict=True)`: they document ground truth for
+  unimplemented commands and will fail CI loudly the moment the command lands, forcing the
+  fixture (and README box) to be updated in the implementing PR.

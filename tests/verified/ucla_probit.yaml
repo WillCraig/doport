@@ -1,0 +1,27 @@
+# UCLA OARC "Stata Data Analysis Examples: Probit Regression" (archived page).
+# Model: probit admit gre gpa i.rank on binary.dta (400 obs).
+name: ucla_probit
+source: "UCLA OARC DAE probit page, archived 2017-02-10: https://web.archive.org/web/20170210050650/http://www.ats.ucla.edu/stat/stata/dae/probit.htm"
+data:
+  url: "https://stats.idre.ucla.edu/stat/stata/dae/binary.dta"
+  filename: binary.dta
+stata: |
+  use "binary.dta", clear
+  probit admit gre gpa i.rank
+status: active
+tol: {abs: 0.0001, rel: 0.001}
+expected:
+  - {label: "gre coef", value: 0.0013756}
+  - {label: "gre se", value: 0.0006489}
+  - {label: "gpa coef", value: 0.4777302}
+  - {label: "gpa se", value: 0.1954625}
+  - {label: "2.rank coef", value: -0.4153992}
+  - {label: "2.rank se", value: 0.1953769}
+  - {label: "3.rank coef", value: -0.812138}
+  - {label: "3.rank se", value: 0.2085956}
+  - {label: "4.rank coef", value: -0.935899}
+  - {label: "4.rank se", value: 0.2456339}
+  - {label: "_cons coef", value: -2.386838}
+  - {label: "_cons se", value: 0.6740879}
+  - {label: "log likelihood", value: -229.20658}
+  - {label: "LR chi2(5)", value: 41.56}

@@ -1174,11 +1174,17 @@ def _fit_pyfixest(sub, yvar, X, names, fe_vars, cluster_var, vce, weights, wtype
         kwargs["vcov"] = {"CRV1": "__cl"}
     elif vce in ("robust", "hc1"):
         kwargs["vcov"] = "hetero"
+    kwargs.setdefault("fixef_rm", "none")
     fit = _pf.feols(formula, data=data, **kwargs)
     coef = fit.coef()
     se = fit.se()
-    pv = fit.pvalues()
-    cov = fit.cov()
+    pv = fit.pvalues() if callable(getattr(fit, "pvalues", None)) else fit.pvalue()
+    try:
+        cov = fit.cov()
+    except Exception:
+        cov = fit.variance_covariance
+        if callable(cov):
+            cov = cov()
     mapping = {}
     for cn, nm in zip(xcols, names):
         mapping[cn] = nm
@@ -1268,6 +1274,13 @@ def _fit_model(yvar, specs, family="ols", fe_vars=(), cluster_var=None, vce="una
             return res
         except Exception:
             pass  # fall through to LSDV
+    if fe_vars:
+        _n_fe_levels = sum(sub[f].nunique(dropna=True) for f in fe_vars)
+        if _n_fe_levels > 1000:
+            raise RuntimeError(
+                f"absorbed fixed effects have {_n_fe_levels} levels: too many for the "
+                "dummy-variable fallback; install pyfixest (pip install 'doport[fe]')"
+            )
     # LSDV / standard path
     Xall = X.copy()
     fe_names = []
@@ -1369,6 +1382,36 @@ def _fit_model(yvar, specs, family="ols", fe_vars=(), cluster_var=None, vce="una
         cov_all = pd.DataFrame(np.asarray(rres.cov_params()), index=keep_names, columns=keep_names)
     except Exception:
         cov_all = pd.DataFrame(np.diag(bse_all.to_numpy() ** 2), index=keep_names, columns=keep_names)
+    if family == "ologit":
+        # statsmodels OrderedModel stores thresholds as (cut1, log increments);
+        # Stata reports the thresholds themselves (/cut1, /cut2, ...).
+        # Transform back, with delta-method SEs/covariance for the cuts.
+        cut_idx = [i for i, nm in enumerate(keep_names) if nm.startswith("/cut")]
+        if len(cut_idx) > 1:
+            theta = params_all.to_numpy(dtype=float)[cut_idx]
+            cov_th = cov_all.to_numpy(dtype=float)[np.ix_(cut_idx, cut_idx)]
+            cuts = np.empty_like(theta)
+            cuts[0] = theta[0]
+            for k in range(1, len(theta)):
+                cuts[k] = cuts[k - 1] + np.exp(theta[k])
+            J = np.zeros((len(theta), len(theta)))
+            J[:, 0] = 1.0
+            for k in range(1, len(theta)):
+                J[k, 1 : k + 1] = np.exp(theta[1 : k + 1])
+            cov_cuts = J @ cov_th @ J.T
+            pvals_arr = np.array(params_all.to_numpy(dtype=float), copy=True)
+            pvals_arr[cut_idx] = cuts
+            params_all = pd.Series(pvals_arr, index=keep_names)
+            bse_arr = np.array(bse_all.to_numpy(dtype=float), copy=True)
+            bse_arr[cut_idx] = np.sqrt(np.maximum(np.diag(cov_cuts), 0.0))
+            bse_all = pd.Series(bse_arr, index=keep_names)
+            cov_arr = np.array(cov_all.to_numpy(dtype=float), copy=True)
+            cov_arr[np.ix_(cut_idx, cut_idx)] = cov_cuts
+            cov_all = pd.DataFrame(cov_arr, index=keep_names, columns=keep_names)
+            try:
+                t_all = params_all / bse_all.replace(0, np.nan)
+            except Exception:
+                pass
     try:
         df_resid = float(rres.df_resid)
     except Exception:
@@ -1388,6 +1431,12 @@ def _fit_model(yvar, specs, family="ols", fe_vars=(), cluster_var=None, vce="una
             _llr_pvalue = float(rres.llr_pvalue)
     except Exception:
         _llr = None
+    _llf = None
+    try:
+        if family != "ols" and hasattr(rres, "llf") and rres.llf is not None:
+            _llf = float(rres.llf)
+    except Exception:
+        _llf = None
     # public params exclude FE dummies (absorbed), keep spec order then _cons
     fe_set = set(fe_names)
     public = [nm for nm in keep_names if nm not in fe_set]
@@ -1424,6 +1473,7 @@ def _fit_model(yvar, specs, family="ols", fe_vars=(), cluster_var=None, vce="una
         "f_df_model": _f_df_model,
         "llr": _llr,
         "llr_pvalue": _llr_pvalue,
+        "llf": _llf,
         "llr_df": float(len([nm for nm in ordered if nm != "_cons" and not nm.startswith("/cut")])),
     }
     globals()["_last"] = res
@@ -1479,6 +1529,8 @@ def _print_est(res):
         )
     if res.get("r2") is not None and res["r2"] == res["r2"]:
         print(f"R2 = {_fmt_num(res['r2'])}")
+    if res.get("llf") is not None and res["llf"] == res["llf"]:
+        print(f"Log likelihood = {_fmt_num(res['llf'])}")
     level = float(res.get("level", 95))
     alpha = 1 - level / 100.0
     is_ols = fam == "ols"
