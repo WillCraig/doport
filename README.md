@@ -164,11 +164,11 @@ downloads the packages to a scratch directory and scores doport's output):
   do-file 13 with 10 unverified (graph commands).
 - **OEGXOW** ([doi:10.7910/DVN/OEGXOW](https://doi.org/10.7910/DVN/OEGXOW)): this package ships
   TeX tables, not logs, so generated `.tex` output is scored against the shipped tables
-  (statistical numbers only; LaTeX formatting counts excluded): **117/237 overall** — Table 1:
-  39/42, Table 2: 42/57, Table 4: 36/66, Appendix Tables 1/3: not generated (the authors'
+  (statistical numbers only; LaTeX formatting counts excluded): **156/237 overall** — Table 1:
+  39/42, Table 2: 54/57, Table 4: 63/66, Appendix Tables 1/3: not generated (the authors'
   `appendmodels` program, incl. `ereturn post`, is now supported, so Table 1 generates with
-  matching coefficients, SEs, and N row; its remaining 3 unmatched numbers are the p-value
-  thresholds printed inside the shipped table's `postfoot` footnote). Appendix Tables 1/3 are
+  matching coefficients, SEs, and N row; each table's remaining 3 unmatched numbers are the
+  p-value thresholds printed inside the shipped table's `postfoot` footnote). Appendix Tables 1/3 are
   not generated because `run_all_exhibits.do` aborts at Figure 3 — the do-file references
   `educ` but the shipped panel data names the variable `education` (Stata errors identically) —
   before the appendix do-files run. 77 statements translated, 80 unverified (mostly
