@@ -534,7 +534,15 @@ class Translator:
                 cond = cond[1:-1].strip()
         cond_py = self._expr(cond)
         body_lines, _ = self._stmts_raw(stmt.body)
-        return [f"if bool({cond_py}):"] + self._indent(body_lines)
+        lines = [f"if bool({cond_py}):"] + self._indent(body_lines)
+        if stmt.else_stmt is not None:
+            els = stmt.else_stmt
+            if (els.header or "").strip().lower() == "else":
+                else_lines, _ = self._stmts_raw(els.body)
+            else:
+                else_lines = self._dispatch_block(els)
+            lines += ["else:"] + self._indent(else_lines)
+        return lines
 
     # -- macros ------------------------------------------------------------
 

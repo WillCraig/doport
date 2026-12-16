@@ -28,6 +28,8 @@ class Statement:
     header: str | None = None
     body: list[Statement] = field(default_factory=list)
     suffix: str = ""
+    # Attached `else { ... }` / `else if (...) { ... }` chain (if-blocks only).
+    else_stmt: Statement | None = None
 
     @property
     def is_block(self) -> bool:
@@ -36,7 +38,10 @@ class Statement:
     def original(self) -> str:
         if self.is_block:
             inner = "\n".join(s.original() for s in self.body)
-            return f"{self.header} {{ {inner} }}{self.suffix}"
+            text = f"{self.header} {{ {inner} }}"
+            if self.else_stmt is not None:
+                text += " " + self.else_stmt.original()
+            return text + self.suffix
         return self.text
 
 
@@ -332,8 +337,78 @@ def scan_statements(text: str, delimit: str = "\n", base_offs=None) -> list[Stat
             body = scan_statements(body_text, mode, body_offs)
             for s in body:
                 s.lineno += brace_line - 1
-            # suffix until terminator
+            # else-chain: `else { ... }` / `else if (...) { ... }` after '}'
+            else_stmt = None
+            tail = None
             j = end + 1
+
+            def _word_at(pos: int, word: str) -> bool:
+                if not text.startswith(word, pos):
+                    return False
+                after = pos + len(word)
+                return after >= n or not (text[after].isalnum() or text[after] == "_")
+
+            def _find_brace(pos: int) -> int:
+                k = pos
+                while k < n:
+                    if text[k] == '"' or text.startswith('`"', k):
+                        k = _skip_string(text, k)
+                        continue
+                    if text[k] == "{":
+                        return k
+                    if text[k] == "\n" and mode == "\n":
+                        return -1
+                    k += 1
+                return -1
+
+            def _parse_sub_body(brace_pos: int):
+                e2 = _find_block_end(text, brace_pos)
+                sub_text = text[brace_pos + 1 : e2]
+                sub = scan_statements(sub_text, mode, _line_offsets(sub_text))
+                bl = _lineno(offs, brace_pos)
+                for s2 in sub:
+                    s2.lineno += bl - 1
+                return sub, e2
+
+            _head_words = header.replace(":", " ").split()
+            _is_if_head = bool(_head_words) and (
+                _head_words[0].lower() == "if"
+                or (_head_words[0].lower() in _PREFIX_WORDS and len(_head_words) > 1 and _head_words[1].lower() == "if")
+            )
+            while _is_if_head:
+                k = j
+                while k < n and text[k] in " \t\r\n":
+                    k += 1
+                if not _word_at(k, "else"):
+                    break
+                m = k + 4
+                while m < n and text[m] in " \t\r\n":
+                    m += 1
+                if _word_at(m, "if"):
+                    b = _find_brace(m)
+                    if b < 0:
+                        break
+                    sub_body, e2 = _parse_sub_body(b)
+                    node = Statement("", _lineno(offs, m), header=text[m:b].strip(), body=sub_body)
+                    j = e2 + 1
+                elif m < n and text[m] == "{":
+                    sub_body, e2 = _parse_sub_body(m)
+                    node = Statement("", _lineno(offs, k), header="else", body=sub_body)
+                    j = e2 + 1
+                    if tail is None:
+                        else_stmt = node
+                    else:
+                        tail.else_stmt = node
+                    break
+                else:
+                    break
+                if tail is None:
+                    else_stmt = node
+                else:
+                    tail.else_stmt = node
+                tail = node
+            # suffix until terminator
+            suffix_start = j
             while j < n:
                 cc = text[j]
                 if mode == "\n" and cc == "\n":
@@ -344,7 +419,7 @@ def scan_statements(text: str, delimit: str = "\n", base_offs=None) -> list[Stat
                     j = _skip_string(text, j)
                     continue
                 j += 1
-            suffix = text[end + 1 : j].strip()
+            suffix = text[suffix_start:j].strip()
             lead = len(text[buf_start:i]) - len(text[buf_start:i].lstrip())
             if header or body:
                 stmts.append(
@@ -354,6 +429,7 @@ def scan_statements(text: str, delimit: str = "\n", base_offs=None) -> list[Stat
                         header=header,
                         body=body,
                         suffix=suffix,
+                        else_stmt=else_stmt,
                     )
                 )
             i = j + 1 if j < n else n
