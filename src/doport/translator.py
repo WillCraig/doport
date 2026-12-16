@@ -2422,6 +2422,12 @@ class Translator:
         comps_raw = parts[0::2]
         seps = parts[1::2]
         comps = tuple(self._parse_factor_component(c) for c in comps_raw)
+        # Stata factor notation: a plain variable inside #/## is categorical;
+        # only an explicit c. prefix makes it continuous there.
+        comps = tuple(
+            ("i", comp[1], None) if comp[0] == "c" and not raw.strip().startswith("c.") else comp
+            for raw, comp in zip(comps_raw, comps)
+        )
         for comp in comps:
             if comp[0] == "dummy":
                 raise Unsupported("level-specific terms inside interactions are not supported")
@@ -2439,7 +2445,7 @@ class Translator:
                     specs.append(("inter", sub, False))
         return specs
 
-    def _estimation(self, text, toks, stmt, family, fe_mode=None):
+    def _estimation(self, text, toks, stmt, family, fe_mode=None, or_display=False):
         """fe_mode: None | 'absorb1' (areg) | 'absorbN' (reghdfe) | 'xtfe'"""
         body, options = self._body_and_options(text, toks)
         qual = self._split_qualifiers(body)
@@ -2508,9 +2514,12 @@ class Translator:
                 vce = "cluster"
             else:
                 raise Unsupported(f"vce({varg[0]}) is not supported")
-        if "or" in options or ("irr" in options and family != "nbreg"):
-            raise Unsupported("logit/probit/poisson , or/irr (odds ratios) is not supported")
-        irr_flag = family == "nbreg" and "irr" in options
+        if "or" in options and family != "logit":
+            raise Unsupported("or is only supported after logit/logistic")
+        if "irr" in options and family not in ("nbreg", "poisson"):
+            raise Unsupported("irr is only supported after poisson/nbreg")
+        or_flag = bool(or_display) or "or" in options
+        irr_flag = family in ("nbreg", "poisson") and "irr" in options
         if "robust" in options and vce != "cluster":
             vce = "robust"
         if "nocons" in options or "noconstant" in options:
@@ -2579,6 +2588,8 @@ class Translator:
             kwargs.append(f"offset=({offset_py})")
         if irr_flag:
             kwargs.append("irr=True")
+        if or_flag:
+            kwargs.append("or_display=True")
         if mask:
             kwargs.append(f"sample_mask=({mask})")
         call = f"_fit_model({depvar!r}, {specs!r}, family={family!r}, " + ", ".join(kwargs) + ")"
@@ -2694,6 +2705,9 @@ class Translator:
     def cmd_logit(self, text, toks, stmt):
         return self._estimation(text, toks, stmt, "logit")
 
+    def cmd_logistic(self, text, toks, stmt):
+        return self._estimation(text, toks, stmt, "logit", or_display=True)
+
     def cmd_probit(self, text, toks, stmt):
         return self._estimation(text, toks, stmt, "probit")
 
@@ -2755,66 +2769,149 @@ class Translator:
             return [f"_gen_assign({newvar!r}, ({code}).where({mask}))" if False else f"_gen_assign({newvar!r}, ({code}), {mask})"]
         return [f"_gen_assign({newvar!r}, ({code}))"]
 
+    def _margins_factor_var(self, part: str, tok: str) -> str:
+        """Underlying variable of one margins varlist component (i./ibN./plain)."""
+        p = part.strip()
+        if p.startswith("c."):
+            raise Unsupported("margins interactions with c. variables are not supported")
+        m = re.fullmatch(r"(?:i\.|ib\d+\.|b\d+\.)?([A-Za-z_][A-Za-z0-9_]*)", p)
+        if not m:
+            raise Unsupported(f"margins term {tok!r} is not supported")
+        return m.group(1)
+
+    def _margins_cells_block(self, parts, tok):
+        vars_ = [self._margins_factor_var(p, tok) for p in parts]
+        if len(set(vars_)) != len(vars_):
+            raise Unsupported(f"margins term {tok!r} repeats a variable")
+        for v in vars_:
+            self._require_plain_var(v)
+        return {"kind": "cells", "var_levels": [(v, None, True) for v in vars_], "fixed": None}
+
+    def _margins_token_blocks(self, tok: str):
+        if "##" in tok:
+            left, right = tok.split("##", 1)
+            blocks = self._margins_token_blocks(left) + self._margins_token_blocks(right)
+            blocks.append(self._margins_cells_block([left, right], tok))
+            return blocks
+        if "#" in tok:
+            return [self._margins_cells_block(tok.split("#"), tok)]
+        if tok.startswith("c."):
+            var = tok[2:]
+            self._require_plain_var(var)
+            return [{"kind": "dydx", "var": var, "fixed": None}]
+        if tok.startswith("i."):
+            var = tok[2:]
+            self._require_plain_var(var)
+            return [{"kind": "cat", "var": var, "fixed": None}]
+        self._require_plain_var(tok)
+        return [{"kind": "auto", "var": tok, "fixed": None}]
+
     def cmd_margins(self, text, toks, stmt):
         body, options = self._body_and_options(text, toks)
         self._check_options(options, {"dydx", "at", "post", "predict", "over", "subpop", "vce", "nose", "mcompare"})
-        if "over" in options or "subpop" in options or "post" in options or "predict" in options:
-            raise Unsupported("margins over()/subpop/post/predict() are not supported (basic margins only)")
+        if "subpop" in options or "post" in options or "predict" in options:
+            raise Unsupported("margins subpop()/post/predict() are not supported")
         if self.last_fe_vars:
             raise Unsupported("margins after FE models (areg/reghdfe/xtreg) is not supported")
+        over_var = None
+        if "over" in options:
+            ov = self._var_tokens(str(options["over"]))
+            if len(ov) != 1:
+                raise Unsupported("margins over() with multiple variables is not supported")
+            over_var = ov[0]
+            self._require_plain_var(over_var)
+        # at(): var=(values) assignments; multi-value -> varying dims, single -> fixed
+        at_dims = []
+        at_fixed = {}
+        if "at" in options:
+            at_text = str(options["at"]).strip()
+            matches = list(re.finditer(r"([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?:\(([^)]*)\)|([^\s]+))", at_text))
+            covered = "".join(m.group(0) for m in matches)
+            if not matches or re.sub(r"\s+", "", covered) != re.sub(r"\s+", "", at_text):
+                raise Unsupported("margins at() must be var=(values) assignments")
+            for m in matches:
+                avar = m.group(1)
+                self._require_plain_var(avar)
+                vals_raw = m.group(2) if m.group(2) is not None else m.group(3)
+                values = [self._scalar_literal(t) for t in self._var_tokens(vals_raw)]
+                if not values:
+                    raise Unsupported("margins at() needs values")
+                if len(values) == 1:
+                    at_fixed[avar] = values[0]
+                else:
+                    at_dims.append((avar, values))
         qual = self._split_qualifiers(body)
         tokens = self._var_tokens(qual["main"]) if qual["main"] else []
-        mode = "auto"
-        var = None
-        if "at" in options:
-            if tokens:
-                raise Unsupported("margins with a variable and at() together is not supported")
-            arg = str(options["at"]).strip()
-            m = re.fullmatch(r"([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?:\((.*)\)|(.+))", arg, re.DOTALL)
-            if not m:
-                raise Unsupported("margins at() must be a single var=(values) assignment")
-            at_var = m.group(1)
-            vals_raw = (m.group(2) or m.group(3) or "").strip()
-            if "=" in vals_raw:
-                raise Unsupported("margins at() with multiple variables is not supported")
-            values = [self._scalar_literal(tok) for tok in self._var_tokens(vals_raw)]
-            if not values:
-                raise Unsupported("margins at() needs values")
-            self._require_plain_var(at_var)
-            mask_at = self._mask_code(qual)
+        mask = self._mask_code(qual)
+        # legacy single-variable at(): keep the established output path
+        if not tokens and "dydx" not in options and over_var is None and len(at_dims) == 1 and not at_fixed:
+            at_var, values = at_dims[0]
             return [
-                f"_samp = _margins_sample(_last, {mask_at})",
+                f"_samp = _margins_sample(_last, {mask})",
                 f"_print_margins_at(_last, {at_var!r}, {values!r}, _samp)",
             ]
+        blocks = []
         if "dydx" in options:
+            if tokens:
+                raise Unsupported("margins with both a variable and dydx() is not supported")
             dv = self._var_tokens(str(options["dydx"]))
             if len(dv) != 1:
                 raise Unsupported("margins dydx() with multiple variables is not supported")
-            var = dv[0]
-            mode = "dydx"
-            if tokens:
-                raise Unsupported("margins with both a variable and dydx() is not supported")
-        elif len(tokens) == 1:
-            tok = tokens[0]
-            if tok.startswith("c."):
-                var = tok[2:]
-                mode = "dydx"
-            elif tok.startswith("i."):
-                var = tok[2:]
-                mode = "cat"
-            else:
-                var = tok
-                mode = "auto"
-        elif not tokens:
-            raise Unsupported("bare margins (overall mean) is not supported; use margins var or dydx()")
+            self._require_plain_var(dv[0])
+            blocks = [{"kind": "dydx", "var": dv[0], "fixed": None}]
         else:
-            raise Unsupported("margins with multiple variables is not supported")
-        self._require_plain_var(var)
-        mask = self._mask_code(qual)
-        return [
-            f"_samp = _margins_sample(_last, {mask})",
-            f"_print_margins_auto(_last, {var!r}, _samp, mode={mode!r})",
-        ]
+            for tok in tokens:
+                blocks.extend(self._margins_token_blocks(tok))
+        if at_dims or at_fixed:
+            at_vars = {v for v, _ in at_dims} | set(at_fixed)
+            merged = []
+            for block in blocks:
+                if block["kind"] in ("dydx", "auto"):
+                    raise Unsupported("margins at() with dydx()/continuous variables is not supported")
+                if block["kind"] == "cat":
+                    if block["var"] in at_vars:
+                        raise Unsupported("margins variable also appears in at()")
+                    block = {
+                        "kind": "cells",
+                        "var_levels": [(block["var"], None, False)] + [(v, vals, False) for v, vals in at_dims],
+                        "fixed": dict(at_fixed),
+                    }
+                elif block["kind"] == "cells":
+                    if {v for v, _, _ in block["var_levels"]} & at_vars:
+                        raise Unsupported("margins variable also appears in at()")
+                    block = {
+                        "kind": "cells",
+                        "var_levels": list(block["var_levels"]) + [(v, vals, False) for v, vals in at_dims],
+                        "fixed": dict(at_fixed),
+                    }
+                merged.append(block)
+            blocks = merged
+            if not blocks:
+                blocks = [{
+                    "kind": "cells" if at_dims else "plain",
+                    "var_levels": [(v, vals, False) for v, vals in at_dims],
+                    "fixed": dict(at_fixed),
+                }]
+        elif not blocks:
+            if over_var is None:
+                raise Unsupported("bare margins (overall mean) is not supported; use margins var or dydx()")
+            blocks = [{"kind": "plain", "var_levels": [], "fixed": None}]
+        lines = [f"_samp = _margins_sample(_last, {mask})"]
+        for block in blocks:
+            kind = block["kind"]
+            if over_var is not None:
+                okind = "ame" if kind == "dydx" else kind
+                lines.append(
+                    f"_print_margins_over(_last, _samp, {over_var!r}, {okind!r}, "
+                    f"var={block.get('var')!r}, var_levels={block.get('var_levels')!r}, fixed={block.get('fixed')!r})"
+                )
+            elif kind in ("cells", "plain"):
+                lines.append(
+                    f"_print_margins_cells(_last, {block.get('var_levels')!r}, _samp, {block.get('fixed')!r})"
+                )
+            else:
+                lines.append(f"_print_margins_auto(_last, {block['var']!r}, _samp, mode={kind!r})")
+        return lines
 
     def _parse_linear_combo(self, expr_text: str):
         """Parse `a + 2*b - c` style test lhs -> {name: coef}."""
