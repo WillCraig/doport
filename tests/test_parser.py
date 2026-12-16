@@ -1,6 +1,4 @@
-import numpy as np
 import pandas as pd
-import pytest
 
 from conftest import exec_do, sample_df
 from doport.parser import split_do_file

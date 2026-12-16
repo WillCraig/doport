@@ -3,7 +3,7 @@ import pandas as pd
 import pytest
 import statsmodels.api as sm
 
-from conftest import exec_do, sample_df
+from conftest import exec_do
 
 
 def est_df():
@@ -161,7 +161,7 @@ def test_areg_reghdfe_xtreg_coefs(tmp_path):
 
 def test_weights_predict_margins_test(tmp_path):
     df = est_df()
-    df["w"] = rng_w = np.random.default_rng(1).random(len(df)) + 0.5
+    df["w"] = np.random.default_rng(1).random(len(df)) + 0.5
     ns, out, res = exec_do(
         tmp_path,
         "use \"in.dta\", clear\n"
