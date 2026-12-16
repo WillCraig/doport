@@ -2445,7 +2445,7 @@ class Translator:
         specs = []
         for t in terms[1:]:
             specs.extend(self._term_specs(t))
-        cluster_var = None
+        cluster_vars: list[str] = []
         vce = "unadjusted"
         add_const = True
         level = 95
@@ -2478,9 +2478,9 @@ class Translator:
         self._check_options(options, allowed)
         if "cluster" in options:
             cv = self._var_tokens(str(options["cluster"]))
-            if len(cv) != 1:
-                raise Unsupported("cluster() needs one variable")
-            cluster_var = self._require_plain_var(cv[0])
+            if len(cv) not in (1, 2):
+                raise Unsupported("cluster() takes one or two variables")
+            cluster_vars = [self._require_plain_var(v) for v in cv]
             vce = "cluster"
         if "vce" in options:
             varg = self._split_ws_top(str(options["vce"]))
@@ -2494,9 +2494,9 @@ class Translator:
             elif v0 == "unadjusted":
                 vce = "unadjusted"
             elif v0 == "cluster":
-                if len(varg) != 2:
-                    raise Unsupported("vce(cluster var) needs a cluster variable")
-                cluster_var = self._require_plain_var(varg[1])
+                if len(varg) not in (2, 3):
+                    raise Unsupported("vce(cluster var...) needs one or two cluster variables")
+                cluster_vars = [self._require_plain_var(v) for v in varg[1:]]
                 vce = "cluster"
             else:
                 raise Unsupported(f"vce({varg[0]}) is not supported")
@@ -2552,11 +2552,13 @@ class Translator:
         self.last_specs = specs
         self.last_fe_vars = fe_vars
         self._last_family = family
+        if len(cluster_vars) == 2 and family != "ols":
+            raise Unsupported("multi-way clustering is only supported for linear models in v1")
         kwargs = []
         if fe_vars:
             kwargs.append(f"fe_vars={fe_vars!r}")
-        if cluster_var:
-            kwargs.append(f"cluster_var={cluster_var!r}")
+        if cluster_vars:
+            kwargs.append(f"cluster_vars={cluster_vars!r}")
         kwargs.append(f"vce={vce!r}")
         if wpy:
             kwargs.append(f"weights=({wpy})")
@@ -2602,7 +2604,7 @@ class Translator:
                 vce = "unadjusted"
             elif v0 == "cluster":
                 if len(varg) != 2:
-                    raise Unsupported("vce(cluster var) needs a cluster variable")
+                    raise Unsupported("ivregress vce(cluster var) needs one cluster variable (multi-way clustering not supported for IV)")
                 cluster_var = self._require_plain_var(varg[1])
                 vce = "cluster"
             else:

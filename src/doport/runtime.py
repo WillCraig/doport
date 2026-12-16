@@ -1340,13 +1340,19 @@ def _fit_pyfixest(sub, yvar, X, names, fe_vars, cluster_var, vce, weights, wtype
     return params_s, bse_s, p_s, cov2, df_resid, fitted
 
 
-def _fit_model(yvar, specs, family="ols", fe_vars=(), cluster_var=None, vce="unadjusted", weights=None, weight_type=None, add_const=True, panel_var=None, level=95, offset=None, sample_mask=None, irr=False):
+def _fit_model(yvar, specs, family="ols", fe_vars=(), cluster_var=None, vce="unadjusted", weights=None, weight_type=None, add_const=True, panel_var=None, level=95, offset=None, sample_mask=None, irr=False, cluster_vars=None):
     d = _df()
     specs = list(specs)
     fe_vars = list(fe_vars)
+    clusters = list(cluster_vars) if cluster_vars else ([cluster_var] if cluster_var else [])
+    if len(clusters) == 1 and cluster_var is None:
+        cluster_var = clusters[0]
+    if len(clusters) > 1 and family != "ols":
+        raise RuntimeError("multi-way clustering is only supported for linear models in doport v1")
     needed = [yvar] + _spec_vars(specs) + fe_vars
-    if cluster_var and cluster_var not in needed:
-        needed.append(cluster_var)
+    for _cv in clusters:
+        if _cv not in needed:
+            needed.append(_cv)
     mask = pd.Series(True, index=d.index)
     for c in needed:
         mask &= d[c].notna()
@@ -1367,7 +1373,7 @@ def _fit_model(yvar, specs, family="ols", fe_vars=(), cluster_var=None, vce="una
     if wser is not None:
         wvals = pd.to_numeric(wser.loc[sub.index], errors="coerce").to_numpy(dtype=float)
     # pyfixest path for FE models (falls back to LSDV below on any failure)
-    if fe_vars and family == "ols" and _pf is not None and not os.environ.get("DOPORT_NO_PYFIXEST"):
+    if fe_vars and family == "ols" and _pf is not None and not os.environ.get("DOPORT_NO_PYFIXEST") and len(clusters) < 2:
         try:
             params_s, bse_s, p_s, cov2, df_resid, fitted = _fit_pyfixest(sub, yvar, X, names, fe_vars, cluster_var, vce, wvals, weight_type, add_const)
             tvals = params_s / bse_s.replace(0, np.nan)
@@ -1429,7 +1435,7 @@ def _fit_model(yvar, specs, family="ols", fe_vars=(), cluster_var=None, vce="una
             model = sm.WLS(y.to_numpy(dtype=float), Xk.to_numpy(dtype=float), weights=wvals * (len(sub) / wvals.sum() if wvals.sum() else 1.0))
         else:
             model = sm.OLS(y.to_numpy(dtype=float), Xk.to_numpy(dtype=float))
-        if cluster_var is not None:
+        if cluster_var is not None and len(clusters) == 1:
             rres = model.fit(cov_type="cluster", cov_kwds={"groups": sub[cluster_var].to_numpy(), "use_correction": True})
         elif vce in ("robust", "hc1"):
             rres = model.fit(cov_type="HC1")
@@ -1573,6 +1579,40 @@ def _fit_model(yvar, specs, family="ols", fe_vars=(), cluster_var=None, vce="una
                 cov_new.loc[nm, "/lnalpha"] = v
         cov_all = cov_new
         keep_names = new_names
+    if family == "ols" and len(clusters) == 2:
+        # Cameron-Gelbach-Miller two-way clustering with Stata-style
+        # small-sample corrections (per-dimension (G/(G-1))*((N-1)/(N-k))).
+        _beta = params_all.to_numpy(dtype=float)
+        _X = Xk.to_numpy(dtype=float)
+        _n = len(sub)
+        _k = len(keep_names)
+        if wvals is not None:
+            _wn = wvals * (_n / wvals.sum() if wvals.sum() else 1.0)
+            _sw = np.sqrt(_wn)
+        else:
+            _sw = np.ones(_n)
+        _Xw = _X * _sw[:, None]
+        _ew = _sw * (y.to_numpy(dtype=float) - _X @ _beta)
+        _bread = np.linalg.pinv(_Xw.T @ _Xw)
+        _scores = _Xw * _ew[:, None]
+
+        def _vc(_keys):
+            if isinstance(_keys, tuple):
+                _g = pd.DataFrame(_scores).groupby([np.asarray(_keys[0]), np.asarray(_keys[1])]).sum().to_numpy()
+            else:
+                _g = pd.DataFrame(_scores).groupby(np.asarray(_keys)).sum().to_numpy()
+            _G = len(_g)
+            _corr = (_G / (_G - 1)) * ((_n - 1) / (_n - _k)) if _G > 1 and _n > _k else 1.0
+            return _corr * (_bread @ (_g.T @ _g) @ _bread)
+
+        _k1 = sub[clusters[0]].to_numpy()
+        _k2 = sub[clusters[1]].to_numpy()
+        _V = _vc(_k1) + _vc(_k2) - _vc((_k1, _k2))
+        bse_all = pd.Series(np.sqrt(np.maximum(np.diag(_V), 0.0)), index=keep_names)
+        cov_all = pd.DataFrame(_V, index=keep_names, columns=keep_names)
+        t_all = params_all / bse_all.replace(0, np.nan)
+        _dfm = max(min(len(pd.unique(_k1)), len(pd.unique(_k2))) - 1, 1)
+        p_all = pd.Series(2 * _stats.t.sf(np.abs(t_all.to_numpy(dtype=float)), _dfm), index=keep_names)
     _f_stat = _f_pvalue = _llr = _llr_pvalue = None
     _f_df_model = 0
     try:
