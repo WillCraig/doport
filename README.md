@@ -118,7 +118,7 @@ Unchecked items are the visible roadmap.
 - [x] `predict` (`xb`, `pr`, `mu`/`predict`, `residuals`; `outcome(n)` for `ologit`)
 - [x] `margins` (partial: `dydx(var)` for one variable, categorical margins `margins i.var` / `margins c.var`, plain `margins`, and `at(singlevar=(...))`) — `over()`, `subpop()`, multi-variable `at()`, `post` not supported
 - [x] `estimates store` / `restore` / `drop` / `clear`, `eststo` (named, unnamed, `eststo clear`)
-- [ ] `lincom`, `nlcom`, `suest`, `estat`
+- [x] `lincom` (linear combinations of coefficients — bare names, `_b[]`/`coef[]`, factor levels; `or`/`irr` display transforms, `level()`, `df()`; nonlinear expressions unsupported), `nlcom`, `suest`, `estat` pending
 - [ ] `margins` with `over()`/`subpop()`/multi-variable `at()`; postestimation after fixed-effects models
 
 ### Output
