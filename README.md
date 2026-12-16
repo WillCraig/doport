@@ -102,7 +102,7 @@ Unchecked items are the visible roadmap.
 - [x] `areg` (absorb), `reghdfe` (absorb; multi-way FE via pyfixest with the `fe` extra, otherwise a dummy-variable fallback — `dof()`/`savefe` not supported)
 - [x] `xtreg, fe`/`re` (partial: fixed effects via LSDV; random effects Swamy–Arora GLS with conventional VCE — `sa`/`mle`/`pa` and `vce(robust/cluster)` not supported; `fd` not supported)
 - [x] Standard errors: `robust`, `hc1`/`hc2`/`hc3`, and `cluster()` (one variable; two variables via Cameron-Gelbach-Miller with Stata's small-sample corrections, linear models only — with two-way clustering, fixed-effects models use the dummy-variable fallback, so >1,000 absorbed levels raise a clear error instead)
-- [x] Weights: `aweight`, `fweight` — `pweight` is treated as an analytic weight, so its standard errors are approximate
+- [x] Weights: `aweight`, `fweight`, `pweight` — `pweight` implies robust VCE by default in `reg`/`logit`/`probit`/`poisson`/`nbreg`/`ivregress` (Stata default); weighted `glm` and weighted `xtreg` are unsupported (UNVERIFIED)
 - [x] `test`, `testparm` (linear hypotheses)
 - [x] `ivregress 2sls` / `liml` — endogenous/instrument parentheses, `i.` instruments, `vce(robust)`/`vce(cluster var)`, `small`; `gmm`/`cue` estimators not supported
 - [x] `nbreg` (NB2 mean dispersion, `irr` display, `offset()`/`exposure()`, robust/cluster SEs)
@@ -137,15 +137,16 @@ Unchecked items are the visible roadmap.
 - [x] `foreach` of `varlist`/`namelist`/`numlist`/`local`/string lists (unrolled, so `` i.`v' `` and `` gen `v'2 `` work)
 - [x] `forvalues` (literal ranges unrolled; dynamic bounds become a real Python loop)
 - [x] Block `if (...) { ... }` on scalar conditions
-- [x] Prefixes: `qui`/`quietly`, `cap`/`capture`, `bysort:` (and bare `bysort g:`), `by:` — both colon and colon-less forms
-- [x] `tempvar`, `tempfile`
+- [x] Prefixes: `qui`/`quietly`, `cap`/`capture`/`capt` (sets `_rc` for `if _rc` branching), `bysort:` (and bare `bysort g:`), `by:` — both colon and colon-less forms
+- [x] `tempvar`, `tempname`, `tempfile`
+- [x] Matrix commands: `mat NAME = expr` (`J()`, `nullmat()`, subscripts with ranges/lists/equation prefixes, `,`/`\` joins, `+`/`-`, `e(b)`/`e(V)`), `mat list`, `mat rown`/`coln`(ames), `gettoken` — element assignment (`mat A[1,2]=`) and `*`/`/`/transpose operators unsupported
 - [x] `do` / `run` includes (static filenames, inlined relative to the do-file)
 - [x] Stata command abbreviations (`sum`, `tab`, `g`, `loc`, `glo`, ...)
-- [ ] `program define` / `end` and user programs with `syntax`
+- [x] `program define` / `end` (and bare `program NAME`): user programs are inlined at call sites with positional/named args; `syntax namelist`/`varlist`/`anything`/`name` and the `eclass` option supported (other syntax specs/options unsupported); `ereturn post`/`local`/`scalar` supported; `exit`/`return` unsupported
 - [x] `else` blocks (including `else if` chains)
 - [ ] `while` loops
-- [ ] Extended macro functions (`: word count`, `: list`, ...)
-- [ ] `capture` with return-code branching (`_rc`), `mata`
+- [ ] Extended macro functions (`: word count`, `: list`, ...; only `: coleq` / `: colfullnames` / `: rowfullnames` supported)
+- [ ] `mata`
 
 ## Validation on real replication packages
 
@@ -158,21 +159,20 @@ downloads the packages to a scratch directory and scores doport's output):
   `codebook.log` is a `summarize *` + `codebook` log, not a log of the replication do-files, so
   the meaningful fidelity score is the summarize block: doport's `use` + bare `summarize`
   reproduces **476/476** numbers from the Stata `summ *` table. Running both replication do-files
-  natively (aggregate mode vs. the whole log) matches 814/1515 numbers with 27 unverified
-  statements; the tables do-file translates 50 statements with 17 unverified (`estpost`, `estadd`,
-  `esttab cells()`, interaction `margins`), and the figures do-file 13 with 10 unverified
-  (graph commands).
+  natively (aggregate mode vs. the whole log) matches 834/1515 numbers with 10 unverified
+  statements; the tables do-file translates 67 statements with 0 unverified, and the figures
+  do-file 13 with 10 unverified (graph commands).
 - **OEGXOW** ([doi:10.7910/DVN/OEGXOW](https://doi.org/10.7910/DVN/OEGXOW)): this package ships
   TeX tables, not logs, so generated `.tex` output is scored against the shipped tables
-  (statistical numbers only; LaTeX formatting counts excluded): **74/237 overall** — Table 2:
-  39/57, Table 4: 35/66, Table 1: 0/42, Appendix Tables 1/3: not generated. The Table 2/4
-  coefficients that do generate match the shipped values; the gaps are (a) the authors'
-  `appendmodels` user program, which merges estimates into table columns and is unsupported
-  (this also blocks Table 1 and the appendix tables), (b) the resulting missing N rows, and
-  (c) a crash in Figure 3, where the do-file references `educ` but the shipped panel data names
-  the variable `education` (the same code would error in Stata). 71 statements translated,
-  123 unverified (mostly graph/coefplot/`sem`/program-definition lines, repeated per unrolled
-  loop iteration).
+  (statistical numbers only; LaTeX formatting counts excluded): **117/237 overall** — Table 1:
+  39/42, Table 2: 42/57, Table 4: 36/66, Appendix Tables 1/3: not generated (the authors'
+  `appendmodels` program, incl. `ereturn post`, is now supported, so Table 1 generates with
+  matching coefficients, SEs, and N row; its remaining 3 unmatched numbers are the p-value
+  thresholds printed inside the shipped table's `postfoot` footnote). Appendix Tables 1/3 are
+  not generated because `run_all_exhibits.do` aborts at Figure 3 — the do-file references
+  `educ` but the shipped panel data names the variable `education` (Stata errors identically) —
+  before the appendix do-files run. 77 statements translated, 80 unverified (mostly
+  graph/coefplot/`sem` lines, repeated per unrolled loop iteration).
 
 ## Limitations
 

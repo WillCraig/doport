@@ -42,6 +42,8 @@ _last = None
 _e = {}
 _r = {}
 _M = {}
+_matrices = {}
+_rc = 0
 _label_defs = {}
 _label_values = {}
 _preserve_stack = []
@@ -451,6 +453,12 @@ def _stringify(x):
     if isinstance(x, pd.Series):
         return x.map(_one)
     return _one(x)
+
+
+def _strval(v):
+    if isinstance(v, str):
+        return v
+    return _stringify(v)
 
 
 def _sin(x):
@@ -1106,6 +1114,264 @@ def _print_list(vars_, mask=None, sepby=None, header=True):
         print(" ".join(vals))
 
 
+def _mat_get(name):
+    if name not in _matrices:
+        raise RuntimeError(f"matrix {name} not found")
+    return _matrices[name]
+
+
+def _mat_set(name, val):
+    _matrices[name] = val
+    return val
+
+
+def _mat_null(name):
+    return _matrices.get(name)
+
+
+def _mat_scalar(v):
+    return (np.array([[float(v)]]), ["r1"], ["c1"])
+
+
+def _mat_J(nr, nc, val=0.0):
+    nr = int(nr)
+    nc = int(nc)
+    if nr < 0 or nc < 0:
+        raise ValueError("J(): dimensions must be nonnegative")
+    return (np.full((nr, nc), float(val)), [f"r{i + 1}" for i in range(nr)], [f"c{j + 1}" for j in range(nc)])
+
+
+def _mat_hconcat(a, b):
+    if a is None:
+        return b
+    if b is None:
+        return a
+    A, arn, acn = a
+    B, brn, bcn = b
+    if A.shape[0] != B.shape[0]:
+        raise ValueError("matrix horizontal concat: row counts differ")
+    return (np.hstack([A, B]), list(arn), list(acn) + list(bcn))
+
+
+def _mat_vconcat(a, b):
+    if a is None:
+        return b
+    if b is None:
+        return a
+    A, arn, acn = a
+    B, brn, bcn = b
+    if A.shape[1] != B.shape[1]:
+        raise ValueError("matrix vertical concat: column counts differ")
+    return (np.vstack([A, B]), list(arn) + list(brn), list(acn))
+
+
+def _mat_arith(a, op, b):
+    A, arn, acn = a
+    B, brn, bcn = b
+    if A.shape != B.shape and A.size != 1 and B.size != 1:
+        raise ValueError(f"matrix {op}: shapes differ")
+    C = A + B if op == "+" else A - B
+    if A.shape == C.shape:
+        return (C, list(arn), list(acn))
+    return (C, list(brn), list(bcn))
+
+
+def _mat_pos(x, names, axis):
+    if isinstance(x, tuple):
+        x = x[1]
+    if isinstance(x, str):
+        if x in names:
+            return names.index(x)
+        raise ValueError(f"matrix {axis} name {x!r} not found")
+    i = int(x) - 1
+    if i < -len(names) or i >= len(names):
+        raise IndexError(f"matrix {axis} index {x} out of range")
+    return i
+
+
+def _mat_index(spec, names, axis):
+    n = len(names)
+    kind = spec[0]
+    if kind == "all":
+        return list(range(n))
+    if kind == "range":
+        ai = _mat_pos(spec[1], names, axis)
+        bi = _mat_pos(spec[2], names, axis)
+        if ai <= bi:
+            return list(range(ai, bi + 1))
+        return list(range(ai, bi - 1, -1))
+    if kind == "list":
+        return [_mat_pos(x, names, axis) for x in spec[1]]
+    if kind == "eq":
+        pref = spec[1]
+        return [i for i, nm in enumerate(names) if str(nm).startswith(str(pref))]
+    raise ValueError(f"unsupported matrix subscript {spec!r}")
+
+
+def _mat_subset(m, rowspec, colspec):
+    A, rn, cn = m
+    ri = _mat_index(rowspec, list(rn), "row")
+    ci = _mat_index(colspec, list(cn), "column")
+    return (A[np.ix_(ri, ci)], [rn[i] for i in ri], [cn[j] for j in ci])
+
+
+def _e_matrix(which):
+    res = globals().get("_last")
+    if not res or "params" not in res or len(res["params"]) == 0:
+        raise RuntimeError(f"e({which}): no estimates available")
+    names = [str(c) for c in res["params"].index]
+    eq = str(res.get("yvar") or "")
+    full = [f"{eq}:{c}" if eq else c for c in names]
+    if which == "b":
+        return (np.asarray(res["params"].to_numpy(dtype=float)).reshape(1, -1), [eq], list(full))
+    cov = res.get("cov")
+    if cov is None or len(cov) == 0:
+        raise RuntimeError("e(V): no covariance matrix available")
+    V = cov.reindex(index=res["params"].index, columns=res["params"].index).to_numpy(dtype=float)
+    return (V, list(full), list(full))
+
+
+def _colnumb(name, col):
+    cn = _mat_get(name)[2]
+    return float(cn.index(col) + 1) if col in cn else np.nan
+
+
+def _rownumb(name, row):
+    rn = _mat_get(name)[1]
+    return float(rn.index(row) + 1) if row in rn else np.nan
+
+
+def _rowsof(name):
+    return float(_mat_get(name)[0].shape[0])
+
+
+def _colsof(name):
+    return float(_mat_get(name)[0].shape[1])
+
+
+def _coleq(name):
+    cn = _mat_get(name)[2]
+    eqs = []
+    for c in cn:
+        e = c.split(":")[0] if ":" in c else ""
+        if e and e not in eqs:
+            eqs.append(e)
+    return " ".join(eqs)
+
+
+def _colfullnames(name):
+    return " ".join(str(c) for c in _mat_get(name)[2])
+
+
+def _rowfullnames(name):
+    return " ".join(str(c) for c in _mat_get(name)[1])
+
+
+def _mat_set_rownames(name, names_str):
+    A, rn, cn = _mat_get(name)
+    names = str(names_str).split()
+    if len(names) != A.shape[0]:
+        raise ValueError(f"mat rown {name}: {len(names)} names for {A.shape[0]} rows")
+    _matrices[name] = (A, names, cn)
+    return _matrices[name]
+
+
+def _mat_set_colnames(name, names_str):
+    A, rn, cn = _mat_get(name)
+    names = str(names_str).split()
+    if len(names) != A.shape[1]:
+        raise ValueError(f"mat coln {name}: {len(names)} names for {A.shape[1]} columns")
+    _matrices[name] = (A, rn, names)
+    return _matrices[name]
+
+
+def _mat_list(name):
+    A, rn, cn = _mat_get(name)
+    print(f"{name}[{A.shape[0]},{A.shape[1]}]")
+    for i in range(A.shape[0]):
+        print(" ".join(_fmt_num(v) for v in A[i]))
+
+
+def _confirm_matrix(name):
+    if name not in _matrices:
+        raise ValueError(f"matrix {name} not found")
+
+
+def _gettoken(names, src):
+    val = str(_M.get(src, ""))
+    toks = val.split()
+    for i, nm in enumerate(names):
+        if i < len(names) - 1:
+            _M[nm] = toks[i] if i < len(toks) else ""
+        else:
+            _M[nm] = " ".join(toks[i:]) if i < len(toks) else ""
+
+
+def _eret_post(bname, vname=None):
+    if bname not in _matrices:
+        raise RuntimeError(f"ereturn post: matrix {bname} not found")
+    B, brn, bcn = _matrices[bname]
+    if B.shape[0] != 1:
+        raise RuntimeError("ereturn post: b must be a row vector")
+    names = [str(c) for c in bcn]
+    plain = [nm.rsplit(":", 1)[-1] for nm in names]
+    params = pd.Series(np.asarray(B[0], dtype=float), index=plain)
+    if vname is not None:
+        if vname not in _matrices:
+            raise RuntimeError(f"ereturn post: matrix {vname} not found")
+        V = np.asarray(_matrices[vname][0], dtype=float)
+        cov = pd.DataFrame(V, index=names, columns=names)
+        diag = np.diag(V)
+        bse = pd.Series(np.sqrt(np.where(diag >= 0, diag, np.nan)), index=plain)
+    else:
+        cov = pd.DataFrame(np.nan, index=names, columns=names)
+        bse = pd.Series(np.nan, index=plain)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        tvals = params / bse
+    pvals = pd.Series(2 * _stats.norm.sf(np.abs(tvals.to_numpy(dtype=float))), index=plain)
+    try:
+        sample = _df()
+        sidx = list(sample.index)
+    except Exception:
+        sample = pd.DataFrame()
+        sidx = []
+    res = {
+        "params": params, "bse": bse, "tvalues": tvals, "pvalues": pvals,
+        "cov": cov, "nobs": None, "df_resid": float(max(len(names), 1)),
+        "r2": None, "family": "posted", "cmd_name": "eret_post",
+        "yvar": brn[0] if brn else "", "specs": [], "levels": {},
+        "fe_vars": [], "add_const": "_cons" in names, "dropped": [],
+        "sample": sample, "sample_index": sidx, "fitted_sample": None,
+        "cluster_var": None, "vce": "unadjusted", "level": 95,
+        "llf": None, "deviance": None, "pearson": None,
+        "wald": None, "wald_df": 0.0, "wald_pvalue": None,
+        "llr": None, "f_stat": None, "locals": {}, "scalars": {},
+        "small": False, "re": False,
+    }
+    globals()["_last"] = res
+    globals()["_estimates"]["__last__"] = res
+    globals()["_e"] = _e_from(res)
+    return res
+
+
+def _eret_local(name, value):
+    res = globals().get("_last")
+    if res is None:
+        raise RuntimeError("ereturn local: no current estimates")
+    res.setdefault("locals", {})[name] = str(value)
+    globals()["_e"] = _e_from(res)
+    return res
+
+
+def _eret_scalar(name, value):
+    res = globals().get("_last")
+    if res is None:
+        raise RuntimeError("ereturn scalar: no current estimates")
+    res.setdefault("scalars", {})[name] = float(value)
+    globals()["_e"] = _e_from(res)
+    return res
+
+
 def _display(*args):
     parts = []
     for a in args:
@@ -1186,20 +1452,31 @@ def _estpost_tabstat(vars_, weights=None, wtype=None, stats=("mean", "sd", "coun
     return res
 
 
-def _est_add_local(name, value):
-    if globals().get("_last") is None:
-        raise RuntimeError("estadd local: no last estimate")
-    _last.setdefault("locals", {})[name] = str(value)
-    globals()["_e"] = _e_from(_last)
-    return _last
+def _est_add_local(name, value, target=None):
+    res = globals()["_estimates"].get(target) if target else globals().get("_last")
+    if res is None:
+        raise RuntimeError("estadd local: no such estimate")
+    res.setdefault("locals", {})[name] = str(value)
+    if res is globals().get("_last"):
+        globals()["_e"] = _e_from(res)
+    return res
 
 
-def _est_add_scalar(name, value):
-    if globals().get("_last") is None:
-        raise RuntimeError("estadd scalar: no last estimate")
-    _last.setdefault("scalars", {})[name] = float(value)
-    globals()["_e"] = _e_from(_last)
-    return _last
+def _est_add_scalar(name, value, target=None):
+    res = globals()["_estimates"].get(target) if target else globals().get("_last")
+    if res is None:
+        raise RuntimeError("estadd scalar: no such estimate")
+    res.setdefault("scalars", {})[name] = float(value)
+    if res is globals().get("_last"):
+        globals()["_e"] = _e_from(res)
+    return res
+
+
+def _cell(smap, pnm):
+    v = smap[pnm]
+    if isinstance(v, pd.Series):
+        v = v.iloc[0]
+    return v
 
 
 def _esttab_cells(models, names, path, options):
@@ -1533,6 +1810,8 @@ def _fit_model(yvar, specs, family="ols", fe_vars=(), cluster_var=None, vce="una
                 "dummy-variable fallback; install pyfixest (pip install 'doport[fe]')"
             )
     # LSDV / standard path
+    if weight_type == "pw" and vce == "unadjusted" and not clusters:
+        vce = "robust"  # Stata: pweights imply robust VCE by default
     Xall = X.copy()
     fe_names = []
     for fe in fe_vars:
@@ -2384,6 +2663,8 @@ def _mlogit_set_rrr(rrr):
 
 
 def _fit_iv(yvar, specs, exog_specs, instr_specs, estimator="2sls", vce="unadjusted", cluster_var=None, weights=None, weight_type=None, add_const=True, level=95, sample_mask=None, small=False):
+    if weight_type == "pw" and vce == "unadjusted" and not cluster_var:
+        vce = "robust"  # Stata: pweights imply robust VCE by default
     d = _df()
     specs = list(specs)
     needed = [yvar] + _spec_vars(specs) + _spec_vars(list(instr_specs)) + _spec_vars(list(exog_specs))
@@ -3065,6 +3346,7 @@ def _star_suffix(p, star_levels):
     for s, thr in sorted(star_levels, key=lambda t: t[1]):
         if p < thr:
             sym = s
+            break
     return sym
 
 
@@ -3129,7 +3411,7 @@ def _esttab(models, names, path=None, options=None):
             row = [str(pnm)]
             for res in sel:
                 if pnm in res["params"]:
-                    c = _fmt_coef(res["params"][pnm], fmt_b) + _star_suffix(float(res["pvalues"][pnm]) if pnm in res["pvalues"] else np.nan, stars)
+                    c = _fmt_coef(_cell(res["params"], pnm), fmt_b) + _star_suffix(float(_cell(res["pvalues"], pnm)) if pnm in res["pvalues"] else np.nan, stars)
                     row.append(c)
                 else:
                     row.append("")
@@ -3137,7 +3419,7 @@ def _esttab(models, names, path=None, options=None):
             if se_flag:
                 row = [""]
                 for res in sel:
-                    row.append(f"({_fmt_coef(res['bse'][pnm], fmt_se)})" if pnm in res["bse"] else "")
+                    row.append(f"({_fmt_coef(_cell(res['bse'], pnm), fmt_se)})" if pnm in res["bse"] else "")
                 lines.append(" & ".join(row) + r" \\")
         for sc in scalars:
             label, key = (str(sc), str(sc)) if isinstance(sc, str) else (str(sc[0]), str(sc[1]))
@@ -3157,12 +3439,12 @@ def _esttab(models, names, path=None, options=None):
         for pnm in chosen:
             row = [str(pnm)]
             for res in sel:
-                row.append(_fmt_coef(res["params"][pnm], fmt_b) if pnm in res["params"] else "")
+                row.append(_fmt_coef(_cell(res["params"], pnm), fmt_b) if pnm in res["params"] else "")
             lines.append(",".join(row))
             if se_flag:
                 row = [str(pnm) + " (se)"]
                 for res in sel:
-                    row.append(_fmt_coef(res["bse"][pnm], fmt_se) if pnm in res["bse"] else "")
+                    row.append(_fmt_coef(_cell(res["bse"], pnm), fmt_se) if pnm in res["bse"] else "")
                 lines.append(",".join(row))
         for sc in scalars:
             label, key = (str(sc), str(sc)) if isinstance(sc, str) else (str(sc[0]), str(sc[1]))
@@ -3180,9 +3462,9 @@ def _esttab(models, names, path=None, options=None):
         row = [str(pnm)]
         for res in sel:
             if pnm in res["params"]:
-                row.append(_fmt_coef(res["params"][pnm], fmt_b) + _star_suffix(float(res["pvalues"][pnm]) if pnm in res["pvalues"] else np.nan, stars))
+                row.append(_fmt_coef(_cell(res["params"], pnm), fmt_b) + _star_suffix(float(_cell(res["pvalues"], pnm)) if pnm in res["pvalues"] else np.nan, stars))
                 if se_flag:
-                    row.append(_fmt_coef(res["bse"][pnm], fmt_se))
+                    row.append(_fmt_coef(_cell(res["bse"], pnm), fmt_se))
         lines.append(" ".join(row))
         for ln in lines[-1:]:
             print(ln)

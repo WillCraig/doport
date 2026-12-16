@@ -1,0 +1,31 @@
+# Stata 18 [P] matrix define manual, Example 2 (p.5): literal matrices,
+# A+B / A-B, rownames/colnames, matrix list. Multiplication/transpose in
+# the full example are unsupported and excluded; duplicated printed
+# values (6, 2) listed once.
+name: stata_manual_matrix
+source: "Stata 18 [P] matrix define manual, Example 2: https://www.stata.com/manuals18/pmatrixdefine.pdf (dataset https://www.stata-press.com/data/r18/auto.dta)"
+data:
+  url: "https://www.stata-press.com/data/r18/auto.dta"
+  filename: auto.dta
+stata: |
+  use "auto.dta", clear
+  matrix A = (1,2\3,4)
+  matrix B = (5,7\9,2)
+  matrix C = A+B
+  matrix list C
+  matrix B = A-B
+  matrix list B
+  matrix rownames A = aa bb
+  matrix colnames A = alpha beta
+  matrix list A
+status: active
+expected:
+  - {label: "C[1,1] (A+B)", value: 6}
+  - {label: "C[1,2] (A+B)", value: 9}
+  - {label: "C[2,1] (A+B)", value: 12}
+  - {label: "B[1,1] (A-B)", value: -4}
+  - {label: "B[1,2] (A-B)", value: -5}
+  - {label: "B[2,1] (A-B)", value: -6}
+  - {label: "A[1,1]", value: 1}
+  - {label: "A[2,1]", value: 3}
+  - {label: "A[2,2]", value: 4}
