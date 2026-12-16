@@ -2724,6 +2724,113 @@ class Translator:
     def cmd_logistic(self, text, toks, stmt):
         return self._estimation(text, toks, stmt, "logit", or_display=True)
 
+    def _glm_impl(self, text, toks, stmt, cmd_name="glm", forced_family=None, forced_link=None):
+        body, options = self._body_and_options(text, toks)
+        display_ignore = {
+            "nolog", "noheader", "nolegend", "noprompt", "nofootnote", "coeflegend",
+            "noomitted", "omitted", "baselevels", "allbaselevels", "noskip", "sums",
+            "vsquish", "nose", "nocnsreturn", "nooutheader", "check", "show",
+        }
+        allowed = display_ignore | {
+            "level", "nocons", "noconstant", "offset", "exposure", "vce",
+            "iterate", "maxiter", "technique", "difficult",
+        }
+        if forced_family is None:
+            allowed |= {"family", "link"}
+        self._check_options(options, allowed)
+        if "vce" in options:
+            varg = self._var_tokens(str(options["vce"]))
+            if not varg or varg[0].lower() != "conventional":
+                raise Unsupported("glm only supports the conventional (OIM) VCE")
+        if forced_family is not None:
+            glm_family, denom_var, glm_link, power = forced_family[0], forced_family[1], forced_link, 1.0
+        else:
+            fam_toks = self._var_tokens(str(options.get("family", "gaussian")))
+            if not fam_toks:
+                raise Unsupported("glm family() needs a name")
+            fam_map = {"binomial": "binomial", "b": "binomial", "bin": "binomial", "poisson": "poisson", "p": "poisson", "pois": "poisson"}
+            if fam_toks[0].lower() not in fam_map:
+                raise Unsupported(f"glm family({fam_toks[0]}) is not supported (binomial/poisson only)")
+            glm_family = fam_map[fam_toks[0].lower()]
+            denom_var = None
+            if len(fam_toks) == 2:
+                if glm_family != "binomial":
+                    raise Unsupported("glm family denominator is only supported for binomial")
+                denom_var = self._require_plain_var(fam_toks[1])
+            elif len(fam_toks) > 2:
+                raise Unsupported("glm family() takes at most a family and a denominator variable")
+            glm_link = "logit" if glm_family == "binomial" else "log"
+            power = 1.0
+            if "link" in options:
+                link_toks = self._var_tokens(str(options["link"]))
+                if not link_toks:
+                    raise Unsupported("glm link() needs a name")
+                lname = link_toks[0].lower()
+                link_map = {"logit": "logit", "l": "logit", "probit": "probit", "pr": "probit", "cloglog": "cloglog", "cl": "cloglog", "log": "log", "identity": "identity", "id": "identity"}
+                if lname == "power":
+                    if len(link_toks) != 2:
+                        raise Unsupported("glm link(power #) needs a numeric value")
+                    try:
+                        power = float(link_toks[1])
+                    except ValueError:
+                        raise Unsupported("glm link(power #) needs a numeric value")
+                    glm_link = "power"
+                elif lname in link_map:
+                    if len(link_toks) != 1:
+                        raise Unsupported(f"glm link({link_toks[0]}) takes no argument")
+                    glm_link = link_map[lname]
+                else:
+                    raise Unsupported(f"glm link({link_toks[0]}) is not supported")
+        qual = self._split_qualifiers(body)
+        wtype, wpy, wnotes = self._weight_code(qual["weight"]) if qual["weight"] else (None, None, [])
+        if wtype == "iweight":
+            raise Unsupported("glm does not support iweights")
+        terms = self._var_tokens(qual["main"]) if qual["main"] else []
+        if len(terms) < 2:
+            raise Unsupported("glm needs a dependent variable and at least one regressor")
+        depvar = self._require_plain_var(terms[0])
+        specs = []
+        for t in terms[1:]:
+            specs.extend(self._term_specs(t))
+        level = 95
+        if "level" in options:
+            try:
+                level = float(str(options["level"]).strip())
+            except ValueError:
+                raise Unsupported("level() must be a literal number")
+        add_const = "nocons" not in options and "noconstant" not in options
+        offset_py = None
+        if "offset" in options:
+            offset_py = self._expr(str(options["offset"]).strip())
+        elif "exposure" in options:
+            offset_py = f"np.log(({self._expr(str(options['exposure']).strip())}))"
+        mask = self._mask_code(qual)
+        self.last_specs = specs
+        self.last_fe_vars = []
+        self._last_family = "glm"
+        kwargs = [f"glm_family={glm_family!r}", f"glm_link={glm_link!r}", f"power={power!r}", f"level={level!r}"]
+        if denom_var:
+            kwargs.append(f"denom_var={denom_var!r}")
+        if wpy:
+            kwargs.append(f"weights=({wpy})")
+        if not add_const:
+            kwargs.append("add_const=False")
+        if offset_py:
+            kwargs.append(f"offset=({offset_py})")
+        if mask:
+            kwargs.append(f"sample_mask=({mask})")
+        if cmd_name == "cloglog":
+            kwargs.append("recode_binary=True")
+        kwargs.append(f"cmd_name={cmd_name!r}")
+        call = f"_fit_glm({depvar!r}, {specs!r}, " + ", ".join(kwargs) + ")"
+        return wnotes + [f"_last = {call}", "_print_est(_last)"]
+
+    def cmd_glm(self, text, toks, stmt):
+        return self._glm_impl(text, toks, stmt)
+
+    def cmd_cloglog(self, text, toks, stmt):
+        return self._glm_impl(text, toks, stmt, cmd_name="cloglog", forced_family=("binomial", None), forced_link="cloglog")
+
     def cmd_probit(self, text, toks, stmt):
         return self._estimation(text, toks, stmt, "probit")
 

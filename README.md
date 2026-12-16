@@ -107,7 +107,7 @@ Unchecked items are the visible roadmap.
 - [x] `test`, `testparm` (linear hypotheses)
 - [x] `ivregress 2sls` / `liml` — endogenous/instrument parentheses, `i.` instruments, `vce(robust)`/`vce(cluster var)`, `small`; `gmm`/`cue` estimators not supported
 - [x] `nbreg` (NB2 mean dispersion, `irr` display, `offset()`/`exposure()`, robust/cluster SEs)
-- [ ] `glm`, `mlogit`/`mprobit`, `cloglog`
+- [x] `glm` (partial: binomial/poisson families with logit/probit/cloglog/log/identity/power links, binomial denominators, `offset()`/`exposure()`; conventional OIM VCE only — gaussian/gamma/nbinomial families and `vce(robust/cluster)` not supported), `cloglog`; `mlogit`/`mprobit` pending
 - [ ] `sem` / `gsem`, `mixed`, survival models (`stcox`, `streg`)
 - [ ] `xtreg` first differences, `xtlogit`
 - [ ] `bootstrap:` / `jackknife:` prefixes

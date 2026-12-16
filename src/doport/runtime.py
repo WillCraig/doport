@@ -25,6 +25,8 @@ try:
     import statsmodels.api as sm
     from scipy import linalg as _scipy_linalg
     from scipy import stats as _stats
+    from scipy.optimize import minimize as _scipy_minimize
+    from scipy.special import gammaln as _gammaln
     from statsmodels.miscmodels.ordinal_model import OrderedModel
 except Exception as _e:  # pragma: no cover
     raise ImportError("doport output needs statsmodels and scipy") from _e
@@ -1898,6 +1900,255 @@ def _fit_xtreg_re(yvar, specs, panel_var, level=95, add_const=True, sample_mask=
     return res
 
 
+def _glm_link_obj(link_name, power=1.0):
+    if link_name == "probit":
+        return sm.families.links.Probit()
+    if link_name == "cloglog":
+        return sm.families.links.CLogLog()
+    if link_name == "log":
+        return sm.families.links.Log()
+    if link_name == "identity":
+        return sm.families.links.Identity()
+    if link_name == "power":
+        return sm.families.links.Power(power=power)
+    return sm.families.links.Logit()
+
+
+def _glm_mu(res, xb):
+    link = _glm_link_obj(res.get("glm_link", "logit"), float(res.get("glm_power", 1.0) or 1.0))
+    return link.inverse(np.asarray(xb, dtype=float))
+
+
+def _fit_glm(yvar, specs, glm_family="binomial", glm_link="logit", denom_var=None, power=1.0, weights=None, add_const=True, level=95, offset=None, sample_mask=None, recode_binary=False, cmd_name="glm"):
+    """glm/cloglog for binomial (optional denominator) and poisson families.
+
+    Point estimates from statsmodels GLM; VCE from the observed information
+    matrix (Stata's OIM), matching Stata for non-canonical links where
+    Fisher scoring (statsmodels' default cov_params) differs.
+    """
+    d = _df()
+    specs = list(specs)
+    needed = [yvar] + _spec_vars(specs) + ([denom_var] if denom_var else [])
+    mask = pd.Series(True, index=d.index)
+    for c in needed:
+        mask &= d[c].notna()
+    wser = None
+    if weights is not None:
+        wser = weights if isinstance(weights, pd.Series) else pd.Series(np.asarray(weights, dtype=float), index=d.index)
+        mask &= pd.to_numeric(wser, errors="coerce").notna()
+    if sample_mask is not None:
+        sm_arr = np.asarray(sample_mask, dtype=bool)
+        if len(sm_arr) == len(d):
+            mask &= pd.Series(sm_arr, index=d.index)
+    sub = d.loc[mask].copy()
+    levels_store: dict = {}
+    X, names, levels_store = _expand_terms(sub, specs, levels_store)
+    seen = set()
+    uniq_idx = []
+    for j, nm in enumerate(names):
+        if nm not in seen:
+            seen.add(nm)
+            uniq_idx.append(j)
+    Xv = X.to_numpy(dtype=float)[:, uniq_idx] if X.shape[1] else X.to_numpy(dtype=float)
+    slope_names = [names[j] for j in uniq_idx]
+    y = pd.to_numeric(sub[yvar], errors="coerce").to_numpy(dtype=float)
+    wvals = None
+    if wser is not None:
+        wvals = pd.to_numeric(wser.loc[sub.index], errors="coerce").to_numpy(dtype=float)
+    off = None
+    if offset is not None:
+        offser = offset if isinstance(offset, pd.Series) else pd.Series(np.asarray(offset, dtype=float), index=d.index)
+        off = pd.to_numeric(offser.loc[sub.index], errors="coerce").to_numpy(dtype=float)
+    if denom_var:
+        denom = pd.to_numeric(sub[denom_var], errors="coerce").to_numpy(dtype=float)
+    else:
+        denom = np.ones(len(sub))
+    if glm_family == "binomial":
+        if recode_binary and not denom_var:
+            s_arr = (y != 0).astype(float)
+        else:
+            s_arr = y
+        if np.any(s_arr < -1e-12) or np.any(s_arr > denom + 1e-12):
+            raise RuntimeError("glm binomial: successes outside [0, denominator]")
+        if not denom_var and not recode_binary and not np.all(np.isin(s_arr, [0.0, 1.0])):
+            raise RuntimeError("glm binomial: dependent variable must be 0/1 (or use family(binomial denomvar))")
+        m_arr = denom
+        endog = np.column_stack([s_arr, m_arr - s_arr]) if denom_var else s_arr
+    else:
+        s_arr = y
+        m_arr = np.ones(len(sub))
+        endog = y
+    link = _glm_link_obj(glm_link, float(power or 1.0))
+    _all_links = [sm.families.links.Logit, sm.families.links.Probit, sm.families.links.CLogLog, sm.families.links.Log, sm.families.links.Identity, sm.families.links.Power]
+
+    class _BinAny(sm.families.Binomial):
+        links = _all_links
+
+    class _PoisAny(sm.families.Poisson):
+        links = _all_links
+
+    fam = _BinAny(link=link) if glm_family == "binomial" else _PoisAny(link=link)
+    full_cols = ([np.ones(len(sub))] if add_const else []) + [Xv[:, j] for j in range(Xv.shape[1])]
+    full_names = (["_cons"] if add_const else []) + slope_names
+    Mfull = np.column_stack(full_cols) if full_cols else np.zeros((len(sub), 0))
+    keep = _rank_keep(Mfull)
+    kept_names = [full_names[j] for j in keep]
+    dropped = [nm for nm in full_names if nm not in kept_names]
+    Xs = Mfull[:, keep] if keep else np.zeros((len(sub), 0))
+    _glm_model = sm.GLM(endog, Xs, family=fam, freq_weights=wvals, offset=off)
+    fit = None
+    beta = None
+    try:
+        _cand = _glm_model.fit()
+        if np.all(np.isfinite(np.asarray(_cand.params, dtype=float))):
+            fit = _cand
+            beta = np.asarray(_cand.params, dtype=float)
+    except Exception:
+        fit = None
+    if beta is None:
+        # IRLS can diverge for non-canonical links whose inverse is
+        # invalid off-domain (e.g. power links); fall back to direct
+        # maximisation of the log-likelihood (BFGS).
+        _w = wvals if wvals is not None else np.ones(len(sub))
+        _off = off if off is not None else np.zeros(len(sub))
+
+        def _negll(b):
+            e = Xs @ b + _off
+            mu_b = fam.link.inverse(e)
+            if not np.all(np.isfinite(mu_b)):
+                return 1e100
+            if glm_family == "binomial":
+                muc = np.clip(mu_b, 1e-12, 1 - 1e-12)
+                return -float(np.sum(_w * (s_arr * np.log(muc) + (m_arr - s_arr) * np.log(1 - muc))))
+            muc = np.clip(mu_b, 1e-12, None)
+            return -float(np.sum(_w * (s_arr * np.log(muc) - muc)))
+
+        _rate = float(np.average(s_arr / np.maximum(m_arr, 1e-12), weights=_w)) if glm_family == "binomial" else float(np.average(s_arr, weights=_w))
+        if glm_link == "probit":
+            _eta0 = float(_stats.norm.ppf(np.clip(_rate, 1e-9, 1 - 1e-9)))
+        elif glm_link == "cloglog":
+            _eta0 = float(np.log(-np.log(1 - np.clip(_rate, 1e-9, 1 - 1e-9))))
+        elif glm_link == "log":
+            _eta0 = float(np.log(max(_rate, 1e-9)))
+        elif glm_link == "identity":
+            _eta0 = float(_rate)
+        elif glm_link == "power":
+            _eta0 = float(np.clip(_rate, 1e-9, None) ** float(power or 1.0))
+        else:
+            _r = np.clip(_rate, 1e-9, 1 - 1e-9)
+            _eta0 = float(np.log(_r / (1 - _r)))
+        _b0 = np.zeros(len(keep))
+        if "_cons" in kept_names:
+            _b0[kept_names.index("_cons")] = _eta0 - float(np.average(_off, weights=_w))
+        _opt = _scipy_minimize(_negll, _b0, method="Nelder-Mead", options={"xatol": 1e-10, "fatol": 1e-10, "maxiter": 20000})
+        _opt2 = _scipy_minimize(_negll, _opt.x, method="BFGS")
+        beta = np.asarray(_opt2.x if _opt2.fun <= _opt.fun else _opt.x, dtype=float)
+        if not np.all(np.isfinite(beta)):
+            raise RuntimeError("glm estimation failed to converge")
+        try:
+            _cand = _glm_model.fit(start_params=beta)
+            _cand_beta = np.asarray(_cand.params, dtype=float)
+            if np.all(np.isfinite(_cand_beta)) and _negll(_cand_beta) <= _negll(beta) + 1e-8:
+                fit = _cand
+                beta = _cand_beta
+        except Exception:
+            fit = None
+    eta = Xs @ beta + (off if off is not None else 0.0)
+    _fb_llf = _fb_dev = _fb_pear = None
+    if fit is None:
+        _w = wvals if wvals is not None else np.ones(len(sub))
+        _mu = fam.link.inverse(eta)
+        if glm_family == "binomial":
+            _muc = np.clip(_mu, 1e-12, 1 - 1e-12)
+            _fb_llf = float(np.sum(_w * (s_arr * np.log(_muc) + (m_arr - s_arr) * np.log(1 - _muc) + _gammaln(m_arr + 1) - _gammaln(s_arr + 1) - _gammaln(m_arr - s_arr + 1))))
+            with np.errstate(divide="ignore", invalid="ignore"):
+                _t1 = np.where(s_arr > 0, s_arr * np.log(s_arr / np.maximum(m_arr * _mu, 1e-300)), 0.0)
+                _t2 = np.where(m_arr - s_arr > 0, (m_arr - s_arr) * np.log((m_arr - s_arr) / np.maximum(m_arr * (1 - _mu), 1e-300)), 0.0)
+            _fb_dev = float(2 * np.sum(_w * (_t1 + _t2)))
+            _fb_pear = float(np.sum(_w * (s_arr - m_arr * _mu) ** 2 / np.maximum(m_arr * _mu * (1 - _mu), 1e-300)))
+        else:
+            _muc = np.clip(_mu, 1e-12, None)
+            _fb_llf = float(np.sum(_w * (s_arr * np.log(_muc) - _mu - _gammaln(s_arr + 1))))
+            with np.errstate(divide="ignore", invalid="ignore"):
+                _t1 = np.where(s_arr > 0, s_arr * np.log(s_arr / _muc), 0.0)
+            _fb_dev = float(2 * np.sum(_w * (_t1 - (s_arr - _mu))))
+            _fb_pear = float(np.sum(_w * (s_arr - _mu) ** 2 / _muc))
+
+    def _ll_i(e):
+        mu = fam.link.inverse(e)
+        if glm_family == "binomial":
+            mu = np.clip(mu, 1e-12, 1 - 1e-12)
+            return s_arr * np.log(mu) + (m_arr - s_arr) * np.log(1 - mu)
+        mu = np.clip(mu, 1e-12, None)
+        return s_arr * np.log(mu) - mu
+
+    h = 1e-4
+    fp2 = (-_ll_i(eta + 2 * h) + 16 * _ll_i(eta + h) - 30 * _ll_i(eta) + 16 * _ll_i(eta - h) - _ll_i(eta - 2 * h)) / (12 * h * h)
+    a = -fp2 * (wvals if wvals is not None else 1.0)
+    Iobs = Xs.T @ (Xs * a[:, None]) if keep else np.zeros((0, 0))
+    try:
+        Vk = np.linalg.inv(Iobs)
+    except np.linalg.LinAlgError:
+        Vk = np.linalg.pinv(Iobs)
+    bse_k = np.sqrt(np.maximum(np.diag(Vk), 0.0)) if keep else np.zeros(0)
+    z_k = beta / np.where(bse_k > 0, bse_k, np.nan)
+    p_k = 2 * _stats.norm.sf(np.abs(z_k))
+    pos = {full_names[j]: i for i, j in enumerate(keep)}
+    ordered = [nm for nm in slope_names if nm in pos] + (["_cons"] if "_cons" in pos else [])
+    params = pd.Series(dtype=float)
+    bse = pd.Series(dtype=float)
+    tvals = pd.Series(dtype=float)
+    pvals = pd.Series(dtype=float)
+    for nm in ordered:
+        i = pos[nm]
+        params[nm] = float(beta[i])
+        bse[nm] = float(bse_k[i])
+        tvals[nm] = float(z_k[i])
+        pvals[nm] = float(p_k[i])
+    if ordered:
+        idx = [pos[nm] for nm in ordered]
+        cov = pd.DataFrame(Vk[np.ix_(idx, idx)], index=ordered, columns=ordered)
+    else:
+        cov = pd.DataFrame()
+    slope_idx = [pos[nm] for nm in ordered if nm != "_cons"]
+    if slope_idx:
+        bs = beta[slope_idx]
+        Vs = Vk[np.ix_(slope_idx, slope_idx)]
+        try:
+            wald = float(bs @ np.linalg.solve(Vs, bs))
+        except np.linalg.LinAlgError:
+            wald = float(bs @ np.linalg.pinv(Vs) @ bs)
+        wald_df = float(len(slope_idx))
+        wald_p = float(_stats.chi2.sf(wald, wald_df))
+    else:
+        wald, wald_df, wald_p = np.nan, 0.0, np.nan
+    if fit is not None:
+        deviance = float(fit.deviance)
+        pearson = float(fit.pearson_chi2)
+    else:
+        deviance = _fb_dev
+        pearson = _fb_pear
+    mu = fam.link.inverse(eta)
+    res = {
+        "params": params, "bse": bse, "pvalues": pvals, "tvalues": tvals,
+        "cov": cov, "nobs": int(len(sub)), "df_resid": float(len(sub) - len(keep)),
+        "r2": None, "family": "glm", "cmd_name": cmd_name,
+        "glm_family": glm_family, "glm_link": glm_link, "glm_power": float(power or 1.0),
+        "denom_var": denom_var, "yvar": yvar, "specs": specs, "levels": levels_store,
+        "fe_vars": [], "add_const": add_const, "dropped": dropped,
+        "sample": sub, "sample_index": list(sub.index),
+        "fitted_sample": pd.Series(np.asarray(mu, dtype=float), index=sub.index),
+        "cluster_var": None, "vce": "unadjusted", "level": level,
+        "llf": float(fit.llf) if fit is not None else _fb_llf, "deviance": deviance, "pearson": pearson,
+        "wald": wald, "wald_df": wald_df, "wald_pvalue": wald_p,
+        "llr": None, "f_stat": None,
+    }
+    globals()["_last"] = res
+    globals()["_estimates"]["__last__"] = res
+    globals()["_e"] = _e_from(res)
+    return res
+
+
 def _fit_iv(yvar, specs, exog_specs, instr_specs, estimator="2sls", vce="unadjusted", cluster_var=None, weights=None, weight_type=None, add_const=True, level=95, sample_mask=None, small=False):
     d = _df()
     specs = list(specs)
@@ -2102,6 +2353,9 @@ def _print_est(res):
         print(f"R2 = {_fmt_num(res['r2'])}")
     if res.get("llf") is not None and res["llf"] == res["llf"]:
         print(f"Log likelihood = {_fmt_num(res['llf'])}")
+    if res.get("deviance") is not None and res["deviance"] == res["deviance"]:
+        print(f"Deviance = {_fmt_num(res['deviance'])}")
+        print(f"Pearson = {_fmt_num(res['pearson'])}")
     if res.get("r2_within") is not None and res["r2_within"] == res["r2_within"]:
         print(f"R2 within = {_fmt_num(res['r2_within'])}")
         print(f"R2 between = {_fmt_num(res['r2_between'])}")
@@ -2149,6 +2403,8 @@ def _linpred(res, dframe, params):
 
 
 def _prob_from_xb(family, xb, res=None, outcome=None):
+    if family == "glm":
+        return _glm_mu(res or {}, xb)
     if family == "logit":
         return 1.0 / (1.0 + np.exp(-xb))
     if family == "probit":
