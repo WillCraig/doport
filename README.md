@@ -116,10 +116,10 @@ Unchecked items are the visible roadmap.
 ### Postestimation
 
 - [x] `predict` (`xb`, `pr`, `mu`/`predict`, `residuals`; `outcome(n)` for `ologit`)
-- [x] `margins` (partial: `dydx(var)` for one variable, categorical margins `margins i.var` / `margins c.var`, interaction cells `margins a#b`/`a##b`, multiple varlist terms, plain `margins`, `at(...)` single- and multi-variable, `over()` single variable) — `subpop()`, `post`, `predict()`, `atmeans` not supported
+- [x] `margins` (partial: `dydx(var)` for one variable, categorical margins `margins i.var` / `margins c.var`, interaction cells `margins a#b`/`a##b`, multiple varlist terms, bare `margins`, `at(...)` single/multi-variable incl. numlist ranges and `(mean)`/`(median)`/`(pN)` statistic forms, `atmeans`, `subpop()` as an if-style qualifier, `over()` single variable) — `post`, `predict()`, `vce(unconditional)` not supported
 - [x] `estimates store` / `restore` / `drop` / `clear`, `eststo` (named, unnamed, `eststo clear`)
 - [x] `lincom` (linear combinations of coefficients — bare names, `_b[]`/`coef[]`, factor levels; `or`/`irr` display transforms, `level()`, `df()`; nonlinear expressions unsupported), `nlcom`, `suest`, `estat` pending
-- [ ] `margins` with `subpop()`; postestimation after fixed-effects models
+- [ ] postestimation after fixed-effects models (`margins` after `areg`/`reghdfe`/`xtreg, fe`)
 
 ### Output
 
