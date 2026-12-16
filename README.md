@@ -100,7 +100,7 @@ Unchecked items are the visible roadmap.
 - [x] `ologit`
 - [x] `poisson` (`offset()`, `exposure()`, `irr` display)
 - [x] `areg` (absorb), `reghdfe` (absorb; multi-way FE via pyfixest with the `fe` extra, otherwise a dummy-variable fallback — `dof()`/`savefe` not supported)
-- [x] `xtreg, fe`/`re` (partial: fixed effects via LSDV; random effects Swamy–Arora GLS with conventional VCE — `sa`/`mle`/`pa` and `vce(robust/cluster)` not supported; `fd` not supported)
+- [x] `xtreg, fe`/`re` (partial: fixed effects via LSDV; random effects Swamy–Arora GLS with conventional VCE — `sa`/`mle`/`pa` and `vce(robust/cluster)` not supported; Stata has no `xtreg, fd` option — first differences are `regress` on `D.`-differenced variables, or `xtivreg, fd` for IV)
 - [x] Standard errors: `robust`, `hc1`/`hc2`/`hc3`, and `cluster()` (one variable; two variables via Cameron-Gelbach-Miller with Stata's small-sample corrections, linear models only — with two-way clustering, fixed-effects models use the dummy-variable fallback, so >1,000 absorbed levels raise a clear error instead)
 - [x] Weights: `aweight`, `fweight`, `pweight` — `pweight` implies robust VCE by default in `reg`/`logit`/`probit`/`poisson`/`nbreg`/`ivregress` (Stata default); weighted `glm` and weighted `xtreg` are unsupported (UNVERIFIED)
 - [x] `svyset` (single-stage designs: pweight, `strata()`, `cluster()`/PSU var or `_n`, stage-1 `fpc()`, `singleunit(missing/certainty)`) and the `svy:` prefix for `reg`/`logit`/`logistic`/`probit`/`poisson` with Taylor-linearized VCE and design df (#PSU − #strata) — multi-stage (`||`) designs, `subpop()`, and `svy:` for other commands unsupported
@@ -109,7 +109,7 @@ Unchecked items are the visible roadmap.
 - [x] `nbreg` (NB2 mean dispersion, `irr` display, `offset()`/`exposure()`, robust/cluster SEs)
 - [x] `glm` (partial: binomial/poisson families with logit/probit/cloglog/log/identity/power links, binomial denominators, `offset()`/`exposure()`; conventional OIM VCE only — gaussian/gamma/nbinomial families and `vce(robust/cluster)` not supported), `cloglog`, `mlogit` (partial: `baseoutcome()`/`rrr` supported; weights and postestimation — `predict`/`margins`/`test`/`lincom`/`esttab` — not supported); `mprobit` pending
 - [ ] `sem` / `gsem`, `mixed`, survival models (`stcox`, `streg`)
-- [ ] `xtreg` first differences, `xtlogit`
+- [x] `xtlogit, fe` (partial: Chamberlain conditional logit with conventional VCE, `or` display, `predict, xb` — `re`/`pa`, weights, and `vce()` options not supported)
 - [ ] `bootstrap:` / `jackknife:` prefixes
 - [ ] `heckman` and other selection models
 
