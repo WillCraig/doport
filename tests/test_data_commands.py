@@ -1,4 +1,3 @@
-import numpy as np
 import pandas as pd
 import pytest
 
@@ -165,7 +164,6 @@ def test_collapse_by(tmp_path):
     )
     df = ns["df"]
     assert list(df["g"]) == [1, 2]
-    g1 = ns["_df"]() if "_df" in ns else None
     assert df.loc[df.g == 1, "y"].iloc[0] == pytest.approx(
         sample_df().loc[sample_df().g == 1, "y"].mean()
     )
@@ -208,7 +206,6 @@ def test_set_seed_and_display(tmp_path):
         dataframes={"in.dta": sample_df()},
     )
     assert "hello" in out
-    expected = np.random.RandomState(12345).rand()
     # set seed reseeds numpy; the next np.random.rand() in the session is
     # not observable after exec, so just check no error and _M-free run.
     assert res.unverified_count == 0

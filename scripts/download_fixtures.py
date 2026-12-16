@@ -18,7 +18,6 @@ Nothing is committed: everything lands in --workdir (default
 from __future__ import annotations
 
 import argparse
-import io
 import json
 import os
 import shutil

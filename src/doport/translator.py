@@ -26,7 +26,7 @@ from pathlib import Path
 import pandas as pd
 from pandas.io.stata import StataReader
 
-from lark import Token, Tree
+from lark import Token
 
 from .parser import (
     Statement,
@@ -1622,7 +1622,7 @@ class Translator:
                     fv = float(ctoks[0].value)
                     key = int(fv) if fv.is_integer() else fv
                 elif len(ctoks) == 1 and ctoks[0].type == "MISSING":
-                    key = np_nan_key = float("nan")
+                    key = float("nan")
                 else:
                     raise Unsupported(f"label define code {code_tok!r} not supported")
                 ltoks = lex_statement(lab_tok)

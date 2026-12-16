@@ -22,7 +22,7 @@ dependencies = [
 fe = ["pyfixest>=0.20"]
 excel = ["openpyxl>=3.1"]
 all = ["pyfixest>=0.20", "openpyxl>=3.1"]
-dev = ["pytest>=8", "pyfixest>=0.20", "openpyxl>=3.1"]
+dev = ["pytest>=8", "pyfixest>=0.20", "openpyxl>=3.1", "ruff>=0.5", "pyyaml>=6"]
 
 [project.scripts]
 doport = "doport.cli:main"
@@ -32,3 +32,12 @@ packages = ["src/doport"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 120
+[tool.ruff.lint]
+select = ["E", "F"]
+# E501: generated-code strings in runtime.py/translator.py contain long
+# intentional lines; lint budget goes to real defects (E/F) not wrapping.
+ignore = ["E501"]

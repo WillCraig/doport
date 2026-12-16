@@ -1,0 +1,6 @@
+---
+description: doport agent instructions (architecture, honesty rules, PR conventions)
+alwaysApply: true
+---
+
+Follow [AGENTS.md](../../AGENTS.md) at the repo root. Key rules: tick a README checklist box only with a passing test against verified Stata output; never guess a translation (emit `# UNVERIFIED`); issue first, small PRs with `Closes #N`; leave semantics-changing PRs open for review.
