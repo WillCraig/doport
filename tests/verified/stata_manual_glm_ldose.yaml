@@ -1,0 +1,28 @@
+# Stata 18 [R] glm manual, grouped-binomial examples (ldose.dta, 8 groups):
+# family(binomial n) with logit and cloglog links. z and p are printed
+# rounded (2dp/3dp) in the manual and are excluded; coefficients, SEs,
+# log likelihood, deviance, and Pearson chi2 are checked strict.
+name: stata_manual_glm_ldose
+source: "Stata 18 [R] glm manual, ldose examples (pp.13-14): https://www.stata.com/manuals18/rglm.pdf (dataset https://www.stata-press.com/data/r18/ldose.dta)"
+data:
+  url: "https://www.stata-press.com/data/r18/ldose.dta"
+  filename: ldose.dta
+stata: |
+  use "ldose.dta", clear
+  glm r ldose, family(binomial n) link(logit)
+  glm r ldose, family(binomial n) link(cloglog)
+status: active
+expected:
+  - {label: "logit ldose coef", value: 34.27034}
+  - {label: "logit ldose se", value: 2.912141}
+  - {label: "logit _cons coef", value: -60.71747}
+  - {label: "logit _cons se", value: 5.180713}
+  - {label: "logit llf", value: -18.71512262}
+  - {label: "logit deviance", value: 11.23220702}
+  - {label: "cloglog ldose coef", value: 22.04118}
+  - {label: "cloglog ldose se", value: 1.793089}
+  - {label: "cloglog _cons coef", value: -39.57232}
+  - {label: "cloglog _cons se", value: 3.229047}
+  - {label: "cloglog llf", value: -14.82222811}
+  - {label: "cloglog deviance", value: 3.446418004}
+  - {label: "cloglog pearson", value: 3.294675153}
