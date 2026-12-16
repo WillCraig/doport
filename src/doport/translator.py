@@ -123,6 +123,8 @@ class Translator:
         self._known_columns: list[str] | None = None
         self.programs: dict[str, dict] = {}
         self._program_depth = 0
+        self._known_labels: dict[str, str] = {}
+        self._last_family: str | None = None
 
     # -- entry points -----------------------------------------------------
 
@@ -650,25 +652,32 @@ class Translator:
     def _track_columns_for_path(self, path_str, lowercase=True):
         if not path_str:
             self._known_columns = None
+            self._known_labels = {}
             return
         candidates = [self.source_dir / path_str, Path(path_str)]
         found = next((c for c in candidates if c.is_file()), None)
         if found is None:
             self._known_columns = None
+            self._known_labels = {}
             return
         try:
             if found.suffix.lower() == ".dta":
                 reader = StataReader(str(found))
                 labels = reader.variable_labels
-                cols = list(labels() if callable(labels) else labels)
+                label_dict = labels() if callable(labels) else labels
+                cols = list(label_dict)
                 self._known_columns = cols
+                self._known_labels = {str(k): str(v) for k, v in dict(label_dict).items() if v}
             elif found.suffix.lower() in (".csv", ".txt"):
                 cols = list(pd.read_csv(found, nrows=0).columns)
                 self._known_columns = self._sanitize_like_runtime(cols, lowercase)
+                self._known_labels = {}
             else:
                 self._known_columns = None
+                self._known_labels = {}
         except Exception:
             self._known_columns = None
+            self._known_labels = {}
 
     @staticmethod
     def _sanitize_like_runtime(names, lowercase=True):
@@ -1282,6 +1291,7 @@ class Translator:
         lines = method(text, toks, stmt)
         if canonical in ("merge", "append", "collapse", "reshape", "drop", "keep", "rename", "clear"):
             self._known_columns = None
+            self._known_labels = {}
         return lines
 
     # -- simple data commands -------------------------------------------------
@@ -2540,6 +2550,7 @@ class Translator:
         mask = self._mask_code(qual)
         self.last_specs = specs
         self.last_fe_vars = fe_vars
+        self._last_family = family
         kwargs = []
         if fe_vars:
             kwargs.append(f"fe_vars={fe_vars!r}")
@@ -2890,7 +2901,7 @@ class Translator:
             "addtext", "excel", "csv", "plain", "text", "singlerow", "width",
         }
         # keep/order/drop etc are handled below; anything else is rejected
-        handled = {"keep", "order", "drop", "b", "se", "coef", "scalars", "scalar", "mtitles", "append", "dec", "star", "starlevels", "noconstant", "excel", "csv", "plain", "text", "bse", "addtext", "style", "replace"}
+        handled = {"keep", "order", "drop", "b", "se", "coef", "scalars", "scalar", "mtitles", "append", "dec", "star", "starlevels", "noconstant", "excel", "csv", "plain", "text", "bse", "addtext", "style", "replace", "cells", "collabels", "label"}
         for name in options:
             if name in handled or name in ignore_display:
                 continue
@@ -2918,6 +2929,10 @@ class Translator:
             path_py = self._path_py(body[btoks[using_idx].end :])
         if names:
             names_py = repr(names)
+        elif self._last_family == "tabstat":
+            names_py = repr(["__tabstat__"])
+        elif self._last_family is not None:
+            names_py = repr(["__last__"])
         elif self.stored_estimates:
             names_py = repr(list(self.stored_estimates))
         else:
@@ -2985,6 +3000,43 @@ class Translator:
                 else:
                     titles.append(tok)
             opts["mtitles"] = titles
+        if "cells" in options:
+            if names:
+                raise Unsupported("esttab cells() with named models is not supported")
+            if self._last_family not in (None, "tabstat"):
+                raise Unsupported("esttab cells() is only supported after estpost tabstat")
+            cells_raw = str(options["cells"]).strip()
+            ctoks = lex_statement(cells_raw)
+            if len(ctoks) == 1 and ctoks[0].type == "STRING":
+                cells_raw = self._decode_stata_string(ctoks[0].value)
+            cells = []
+            for m in re.finditer(r"([A-Za-z_][\w]*)\s*(?:\(\s*fmt\(([^)]*)\)\s*\))?", cells_raw):
+                stat_name, fmt_raw = m.group(1), (m.group(2) or "").strip()
+                if stat_name not in ("mean", "sd", "count", "min", "max", "sum", "median"):
+                    raise Unsupported(f"esttab cells() statistic {stat_name} is not supported")
+                if not fmt_raw or fmt_raw == "%9.0g":
+                    fmt = "%.4g"
+                elif fmt_raw.isdigit():
+                    fmt = f"%.{fmt_raw}f"
+                elif fmt_raw.startswith("%"):
+                    fmt = fmt_raw
+                else:
+                    raise Unsupported(f"esttab cells() fmt({fmt_raw}) is not supported")
+                cells.append((stat_name, fmt))
+            if not cells:
+                raise Unsupported("empty esttab cells()")
+            opts["cells"] = cells
+            if "label" in options:
+                opts["label"] = True
+            if "collabels" in options:
+                collabels = []
+                for tok in self._split_ws_top(str(options["collabels"])):
+                    ct = lex_statement(tok)
+                    if len(ct) == 1 and ct[0].type == "STRING":
+                        collabels.append(self._decode_stata_string(ct[0].value))
+                    else:
+                        collabels.append(tok)
+                opts["collabels"] = collabels
         style = str(options.get("style", "")).lower()
         if style in ("tex", "csv"):
             opts["style"] = style
@@ -3004,7 +3056,64 @@ class Translator:
         return self._esttab_impl(text, toks, stmt, default_se=False, default_append=True)
 
     def cmd_estpost(self, text, toks, stmt):
-        raise Unsupported("estpost is not supported yet (see roadmap)")
+        body, options = self._body_and_options(text, toks)
+        self._check_options(options, {"stat", "stats", "c", "by", "fast", "nose", "level"})
+        if "by" in options or "fast" in options or "nose" in options:
+            raise Unsupported("estpost tabstat by()/fast/nose are not supported")
+        cval = str(options.get("c", "stat")).strip().lower()
+        if cval not in ("stat", "col"):
+            raise Unsupported("estpost tabstat c() other than c(stat) is not supported")
+        stats_raw = options.get("stat", options.get("stats", "mean sd count min max"))
+        stats = [s.strip() for s in re.split(r"[\s,]+", str(stats_raw).strip()) if s.strip()]
+        allowed_stats = {"mean", "sd", "count", "min", "max", "sum", "median"}
+        bad = [s for s in stats if s not in allowed_stats]
+        if bad or not stats:
+            raise Unsupported(f"estpost tabstat stats {bad or stats} are not supported")
+        qual = self._split_qualifiers(body)
+        if qual["if"] or qual["in"]:
+            raise Unsupported("estpost tabstat if/in qualifiers are not supported")
+        rest = qual["main"].strip()
+        words = rest.split()
+        if not words or words[0].lower() != "tabstat":
+            raise Unsupported("only 'estpost tabstat' is supported")
+        varpart = rest[len(words[0]) :].strip()
+        vars_ = self._var_tokens(varpart, expand_wildcards=True)
+        if not vars_:
+            raise Unsupported("estpost tabstat needs a varlist")
+        for v in vars_:
+            self._require_plain_var(v)
+        wtype, wpy, wnotes = self._weight_code(qual["weight"]) if qual["weight"] else (None, None, [])
+        labels = {v: self._known_labels[v] for v in vars_ if v in self._known_labels}
+        self._last_family = "tabstat"
+        return wnotes + [
+            f"_last = _estpost_tabstat({vars_!r}, weights=({wpy}), wtype={wtype!r}, "
+            f"stats={tuple(stats)!r}, labels={labels!r})"
+        ]
+
+    def cmd_estadd(self, text, toks, stmt):
+        body, options = self._body_and_options(text, toks)
+        if options:
+            raise Unsupported("estadd with options is not supported")
+        btoks = lex_statement(body)
+        if len(btoks) < 2 or btoks[0].type != "NAME":
+            raise Unsupported("malformed estadd")
+        kind = btoks[0].value.lower()
+        if kind not in ("local", "scalar"):
+            raise Unsupported(f"estadd {kind} is not supported")
+        if btoks[1].type != "NAME":
+            raise Unsupported("estadd needs a plain name")
+        name = btoks[1].value
+        rest = body[btoks[1].end :].strip()
+        if kind == "local":
+            rtoks = lex_statement(rest)
+            if len(rtoks) == 1 and rtoks[0].type == "STRING":
+                return [f"_est_add_local({name!r}, {self._string_py(rest)})"]
+            raise Unsupported("estadd local needs a single quoted string")
+        # scalar: NAME = expr  (or NAME expr)
+        expr_text = rest[1:].strip() if rest.startswith("=") else rest
+        if not expr_text:
+            raise Unsupported("estadd scalar needs an expression")
+        return [f"_est_add_scalar({name!r}, ({self._expr(expr_text)}))"]
 
     # -- do / run inclusion ---------------------------------------------------------
 

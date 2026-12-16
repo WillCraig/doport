@@ -124,9 +124,9 @@ Unchecked items are the visible roadmap.
 - [x] `summarize` (default statistics and `meanonly`) — `detail`, `level()`, `sepby()` not supported
 - [x] `tabulate` one-way (frequencies, percents, cumulative, `gen()` dummies, `missing`, `nolab`) — two-way cell/row/col percentages and `matsize` tables not supported
 - [x] `count`, `describe` (bare form only), `display`
-- [x] `esttab` / `estout` / `outreg2` — TeX, CSV, and display tables; `keep()`/`drop()` (with wildcards), `b(%fmt)`, `se`, star thresholds, `scalars()`, `mtitles()`, `dec()`, `noconstant`, `append` — `cells()`, Excel/Word styles, `booktabs` styling options beyond display-ignored cosmetics not supported
+- [x] `esttab` / `estout` / `outreg2` — TeX, CSV, and display tables; `keep()`/`drop()` (with wildcards), `b(%fmt)`, `se`, star thresholds, `scalars()`, `mtitles()`, `dec()`, `noconstant`, `append` — `cells()` supported only for `estpost tabstat` results (below), Excel/Word styles, `booktabs` styling options beyond display-ignored cosmetics not supported
 - [ ] `putexcel`, `putdocx`, `putpdf`
-- [ ] `estpost` / `estadd` (hence descriptive tables built that way)
+- [x] `estpost tabstat` (partial: `c(stat)`, `stat(mean sd count min max sum median)`, weights; `by()`/`fast` not supported) and `estadd local`/`scalar` (usable via `esttab scalars()`)
 - [ ] Graphs (`twoway`, `histogram`, `graph`, `coefplot`, `marginsplot`, `grstyle`)
 
 ### Programming and macros

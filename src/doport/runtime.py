@@ -1010,7 +1010,128 @@ def _e_from(res):
     if res.get("r2") is not None:
         out["r2"] = res.get("r2")
         out["R2"] = res.get("r2")
+    out.update(res.get("scalars") or {})
+    out.update(res.get("locals") or {})
     return out
+
+
+def _estpost_tabstat(vars_, weights=None, wtype=None, stats=("mean", "sd", "count", "min", "max"), labels=None):
+    d = _df()
+    wvals = None
+    if weights is not None:
+        wvals = pd.to_numeric(weights if isinstance(weights, pd.Series) else pd.Series(np.asarray(weights, dtype=float), index=d.index), errors="coerce").to_numpy(dtype=float)
+    computed = {}
+    for st in stats:
+        computed[st] = {}
+    for v in vars_:
+        s = pd.to_numeric(d[v], errors="coerce")
+        if wvals is not None:
+            n, mean, sd = _weighted_mean_sd(s.to_numpy(dtype=float), wvals, wtype or "aw")
+        else:
+            n = int(s.notna().sum())
+            mean = float(s.mean()) if n else np.nan
+            sd = float(s.std(ddof=1)) if n > 1 else np.nan
+        vals = {
+            "mean": mean,
+            "sd": sd,
+            "count": float(n),
+            "min": float(s.min()) if n else np.nan,
+            "max": float(s.max()) if n else np.nan,
+            "sum": float(s.sum()) if n else np.nan,
+            "median": float(s.median()) if n else np.nan,
+        }
+        for st in stats:
+            computed[st][v] = vals[st]
+    counts = [computed["count"][v] for v in vars_ if "count" in computed]
+    res = {
+        "family": "tabstat",
+        "params": pd.Series(dtype=float),
+        "bse": pd.Series(dtype=float),
+        "pvalues": pd.Series(dtype=float),
+        "tvalues": pd.Series(dtype=float),
+        "cov": pd.DataFrame(),
+        "nobs": int(min(counts)) if counts else int(len(d)),
+        "vars": list(vars_),
+        "stats": computed,
+        "labels": dict(labels or {}),
+        "yvar": None,
+        "specs": [],
+        "levels": {},
+        "fe_vars": [],
+        "sample_index": list(d.index),
+        "r2": None,
+        "llf": None,
+    }
+    globals()["_last"] = res
+    globals()["_e"] = _e_from(res)
+    globals()["_estimates"]["__tabstat__"] = res
+    globals()["_estimates"]["__last__"] = res
+    return res
+
+
+def _est_add_local(name, value):
+    if globals().get("_last") is None:
+        raise RuntimeError("estadd local: no last estimate")
+    _last.setdefault("locals", {})[name] = str(value)
+    globals()["_e"] = _e_from(_last)
+    return _last
+
+
+def _est_add_scalar(name, value):
+    if globals().get("_last") is None:
+        raise RuntimeError("estadd scalar: no last estimate")
+    _last.setdefault("scalars", {})[name] = float(value)
+    globals()["_e"] = _e_from(_last)
+    return _last
+
+
+def _esttab_cells(models, names, path, options):
+    cells = options.get("cells") or []
+    collabels = options.get("collabels") or []
+    use_labels = bool(options.get("label"))
+    style = options.get("style") or ""
+    headers = [str(c[0]) for c in cells]
+    if collabels and len(collabels) == len(cells):
+        headers = [str(c) for c in collabels]
+    _missing = [nm for nm in names if nm not in models]
+    if _missing:
+        print(f"# note: models not available (skipped): {', '.join(_missing)}")
+    sel = [models[nm] for nm in names if nm in models]
+    for res in sel:
+        if res.get("family") != "tabstat":
+            raise RuntimeError("esttab cells() is only supported for estpost tabstat results")
+    res = sel[0] if sel else {"vars": [], "stats": {}, "labels": {}}
+    rows = []
+    for v in res.get("vars", []):
+        label = (res.get("labels") or {}).get(v, v) if use_labels else v
+        row = [str(label)]
+        for st, fmt in cells:
+            row.append(_fmt_coef(res["stats"][st][v], fmt))
+        rows.append(row)
+    if path and (str(path).endswith(".tex") or style == "tex"):
+        lines = [r"\begin{tabular}{l" + "c" * len(cells) + "}", r"\toprule"]
+        lines.append(" & ".join([""] + headers) + r" \\")
+        lines.append(r"\midrule")
+        for row in rows:
+            lines.append(" & ".join(row) + r" \\")
+        lines.append(r"\bottomrule")
+        lines.append(r"\end{tabular}")
+        mode = "a" if options.get("append") else "w"
+        with open(_stata_path(path), mode, encoding="utf-8") as fh:
+            fh.write("\n".join(lines) + "\n")
+        return lines
+    if path and (str(path).endswith(".csv") or style == "csv"):
+        lines = [",".join(["variable"] + headers)]
+        lines += [",".join(row) for row in rows]
+        mode = "a" if options.get("append") else "w"
+        with open(_stata_path(path), mode, encoding="utf-8") as fh:
+            fh.write("\n".join(lines) + "\n")
+        return lines
+    lines = [" ".join(["variable"] + headers)]
+    for row in rows:
+        lines.append(" ".join(row))
+        print(lines[-1])
+    return lines
 
 
 def _fmt_level(v):
@@ -1270,6 +1391,7 @@ def _fit_model(yvar, specs, family="ols", fe_vars=(), cluster_var=None, vce="una
                 "aldof": aldof,
             }
             globals()["_last"] = res
+            globals()["_estimates"]["__last__"] = res
             globals()["_e"] = _e_from(res)
             return res
         except Exception:
@@ -1477,6 +1599,7 @@ def _fit_model(yvar, specs, family="ols", fe_vars=(), cluster_var=None, vce="una
         "llr_df": float(len([nm for nm in ordered if nm != "_cons" and not nm.startswith("/cut")])),
     }
     globals()["_last"] = res
+    globals()["_estimates"]["__last__"] = res
     globals()["_e"] = _e_from(res)
     return res
 
@@ -1823,6 +1946,17 @@ def _esttab(models, names, path=None, options=None):
     style = options.get("style") or ""
     append_mode = options.get("append", False)
     noconstant = options.get("noconstant", False)
+    if options.get("cells"):
+        return _esttab_cells(models, names, path, options)
+
+    def _scalar_val(res, key):
+        if key in res and res.get(key) is not None:
+            return res.get(key)
+        for sub in ("locals", "scalars"):
+            d = res.get(sub) or {}
+            if key in d:
+                return d[key]
+        return _e_from(res).get(key)
 
     def _allowed(nm):
         if noconstant and nm == "_cons":
@@ -1867,12 +2001,8 @@ def _esttab(models, names, path=None, options=None):
             label, key = (str(sc), str(sc)) if isinstance(sc, str) else (str(sc[0]), str(sc[1]))
             row = [label]
             for res in sel:
-                v = res.get(key)
-                if v is None and key == "nobs":
-                    v = res.get("nobs")
-                if v is None and key == "r2":
-                    v = res.get("r2")
-                row.append(_fmt_coef(v, fmt_b) if v is not None else "")
+                v = _scalar_val(res, key)
+                row.append(str(v) if isinstance(v, str) else (_fmt_coef(v, fmt_b) if v is not None else ""))
             lines.append(" & ".join(row) + r" \\")
         lines.append(r"\bottomrule")
         lines.append(r"\end{tabular}")
@@ -1896,8 +2026,8 @@ def _esttab(models, names, path=None, options=None):
             label, key = (str(sc), str(sc)) if isinstance(sc, str) else (str(sc[0]), str(sc[1]))
             row = [label]
             for res in sel:
-                v = res.get(key)
-                row.append(_fmt_coef(v, fmt_b) if v is not None else "")
+                v = _scalar_val(res, key)
+                row.append(str(v) if isinstance(v, str) else (_fmt_coef(v, fmt_b) if v is not None else ""))
             lines.append(",".join(row))
         mode = "a" if append_mode else "w"
         with open(_stata_path(path), mode, encoding="utf-8") as fh:
@@ -1918,8 +2048,8 @@ def _esttab(models, names, path=None, options=None):
         label, key = (str(sc), str(sc)) if isinstance(sc, str) else (str(sc[0]), str(sc[1]))
         row = [label]
         for res in sel:
-            v = res.get(key)
-            row.append(_fmt_coef(v, fmt_b) if v is not None else "")
+            v = _scalar_val(res, key)
+            row.append(str(v) if isinstance(v, str) else (_fmt_coef(v, fmt_b) if v is not None else ""))
         print(" ".join(row))
     return lines
 
