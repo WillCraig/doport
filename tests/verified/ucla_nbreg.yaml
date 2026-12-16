@@ -1,6 +1,6 @@
 # UCLA OARC "Stata Data Analysis Examples: Negative Binomial Regression" (archived page).
 # Model: nbreg daysabs math i.prog on nb_data.dta (314 obs), NB2 mean dispersion.
-# STATUS: pending - nbreg is not yet translated (expect UNVERIFIED); flips to active when implemented.
+# Second line adds the page's IRR display model (their `nbreg, irr` replay) with explicit vars.
 name: ucla_nbreg
 source: "UCLA OARC DAE nbreg page, archived 2017-02-10: https://web.archive.org/web/20170210130459/http://www.ats.ucla.edu/stat/stata/dae/nbreg.htm"
 data:
@@ -9,7 +9,8 @@ data:
 stata: |
   use "nb_data.dta", clear
   nbreg daysabs math i.prog
-status: pending
+  nbreg daysabs math i.prog, irr
+status: active
 tol: {abs: 0.0001, rel: 0.001}
 expected:
   - {label: "math coef", value: -0.005993}
@@ -24,3 +25,6 @@ expected:
   - {label: "/lnalpha se", value: 0.1027882}
   - {label: "alpha", value: 0.9683231}
   - {label: "LR chi2(3)", value: 61.69}
+  - {label: "math IRR", value: 0.9940249}
+  - {label: "2.prog IRR", value: 0.6435471}
+  - {label: "3.prog IRR", value: 0.2784127}
