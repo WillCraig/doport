@@ -2831,6 +2831,61 @@ class Translator:
     def cmd_cloglog(self, text, toks, stmt):
         return self._glm_impl(text, toks, stmt, cmd_name="cloglog", forced_family=("binomial", None), forced_link="cloglog")
 
+    def cmd_mlogit(self, text, toks, stmt):
+        body, options = self._body_and_options(text, toks)
+        display_ignore = {
+            "nolog", "noheader", "nolegend", "noprompt", "nofootnote", "coeflegend",
+            "noomitted", "omitted", "baselevels", "allbaselevels", "noskip", "sums",
+            "vsquish", "nose", "nocnsreturn", "nooutheader", "check", "show",
+        }
+        allowed = display_ignore | {"level", "nocons", "noconstant", "baseoutcome", "rrr", "iterate", "maxiter", "technique", "difficult"}
+        self._check_options(options, allowed)
+        qual = self._split_qualifiers(body)
+        if qual["weight"]:
+            raise Unsupported("mlogit with weights is not supported")
+        terms = self._var_tokens(qual["main"]) if qual["main"] else []
+        if not terms:
+            # redisplay form: `mlogit` / `mlogit, rrr`
+            if self._last_family == "mlogit" and not (set(options) - display_ignore - {"rrr"}):
+                lines = []
+                if "rrr" in options:
+                    lines.append("_mlogit_set_rrr(True)")
+                return lines + ["_print_est(_last)"]
+            raise Unsupported("mlogit needs a dependent variable and at least one regressor")
+        if len(terms) < 2:
+            raise Unsupported("mlogit needs a dependent variable and at least one regressor")
+        depvar = self._require_plain_var(terms[0])
+        specs = []
+        for t in terms[1:]:
+            specs.extend(self._term_specs(t))
+        level = 95
+        if "level" in options:
+            try:
+                level = float(str(options["level"]).strip())
+            except ValueError:
+                raise Unsupported("level() must be a literal number")
+        base_py = None
+        if "baseoutcome" in options:
+            try:
+                base_py = repr(float(str(options["baseoutcome"]).strip()))
+            except ValueError:
+                raise Unsupported("mlogit baseoutcome() must be a numeric outcome value")
+        mask = self._mask_code(qual)
+        self.last_specs = specs
+        self.last_fe_vars = []
+        self._last_family = "mlogit"
+        kwargs = [f"level={level!r}"]
+        if base_py is not None:
+            kwargs.append(f"base={base_py}")
+        if "rrr" in options:
+            kwargs.append("rrr=True")
+        if "nocons" in options or "noconstant" in options:
+            kwargs.append("add_const=False")
+        if mask:
+            kwargs.append(f"sample_mask=({mask})")
+        call = f"_fit_mlogit({depvar!r}, {specs!r}, " + ", ".join(kwargs) + ")"
+        return [f"_last = {call}", "_print_est(_last)"]
+
     def cmd_probit(self, text, toks, stmt):
         return self._estimation(text, toks, stmt, "probit")
 
@@ -2867,6 +2922,8 @@ class Translator:
         return lines
 
     def cmd_predict(self, text, toks, stmt):
+        if self._last_family == "mlogit":
+            raise Unsupported("predict after mlogit is not supported")
         body, options = self._body_and_options(text, toks)
         self._check_options(options, {"xb", "pr", "probability", "residuals", "mu", "score", "outcome", "default", "stdp", "se", "n", "at", "replace"})
         if "score" in options or "stdp" in options or "se" in options or "at" in options:
@@ -2930,6 +2987,8 @@ class Translator:
         return [{"kind": "auto", "var": tok, "fixed": None}]
 
     def cmd_margins(self, text, toks, stmt):
+        if self._last_family == "mlogit":
+            raise Unsupported("margins after mlogit is not supported")
         body, options = self._body_and_options(text, toks)
         self._check_options(options, {"dydx", "at", "post", "predict", "over", "subpop", "vce", "nose", "mcompare"})
         if "subpop" in options or "post" in options or "predict" in options:
@@ -3083,6 +3142,8 @@ class Translator:
         return coefmap
 
     def cmd_test(self, text, toks, stmt):
+        if self._last_family == "mlogit":
+            raise Unsupported("test after mlogit is not supported")
         rest = text[toks[0].end :].strip()
         if re.search(r",\s*(eq|equal)\s*\(", rest):
             raise Unsupported("test with eq() is not supported")
@@ -3135,6 +3196,8 @@ class Translator:
         return [f"_wald_test(_last, {constraints!r})"]
 
     def cmd_testparm(self, text, toks, stmt):
+        if self._last_family == "mlogit":
+            raise Unsupported("testparm after mlogit is not supported")
         body, options = self._body_and_options(text, toks)
         self._check_options(options, {"eq", "equal"})
         terms = self._var_tokens(body)
@@ -3162,6 +3225,8 @@ class Translator:
         return None
 
     def cmd_lincom(self, text, toks, stmt):
+        if self._last_family == "mlogit":
+            raise Unsupported("lincom after mlogit is not supported")
         body, options = self._body_and_options(text, toks)
         self._check_options(options, {"or", "irr", "level", "df"})
         if "or" in options and "irr" in options:
@@ -3276,6 +3341,8 @@ class Translator:
         return "%.4g"
 
     def _esttab_impl(self, text, toks, stmt, default_se: bool, default_append: bool):
+        if self._last_family == "mlogit":
+            raise Unsupported("esttab/estout after mlogit is not supported")
         body, options = self._body_and_options(text, toks)
         ignore_display = {
             "label", "booktabs", "title", "collabels", "nomtitle", "nonumber", "not",

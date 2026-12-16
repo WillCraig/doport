@@ -1,0 +1,40 @@
+# Stata 18 [R] mlogit manual, Examples 1-3 (sysdsn1.dta, health insurance
+# choice, N=616 after missing outcomes): default base outcome (Ex.1),
+# baseoutcome(2) (Ex.2), and the `mlogit, rrr` redisplay (Ex.3). z and p
+# are printed rounded (2dp/3dp) in the manual and are excluded;
+# coefficients, SEs, RRRs, and log likelihood are checked strict.
+name: stata_manual_mlogit
+source: "Stata 18 [R] mlogit manual, Examples 1-3 (pp.5-8): https://www.stata.com/manuals18/rmlogit.pdf (dataset https://www.stata-press.com/data/r18/sysdsn1.dta)"
+data:
+  url: "https://www.stata-press.com/data/r18/sysdsn1.dta"
+  filename: sysdsn1.dta
+stata: |
+  use "sysdsn1.dta", clear
+  mlogit insure nonwhite
+  mlogit insure nonwhite, baseoutcome(2)
+  mlogit, rrr
+status: active
+expected:
+  - {label: "ex1 prepaid nonwhite coef", value: 0.6608212}
+  - {label: "ex1 prepaid nonwhite se", value: 0.2157321}
+  - {label: "ex1 prepaid cons coef", value: -0.1879149}
+  - {label: "ex1 prepaid cons se", value: 0.0937644}
+  - {label: "ex1 uninsure nonwhite coef", value: 0.3779586}
+  - {label: "ex1 uninsure nonwhite se", value: 0.407589}
+  - {label: "ex1 uninsure cons coef", value: -1.941934}
+  - {label: "ex1 uninsure cons se", value: 0.1782185}
+  - {label: "ex2 indemnity nonwhite coef", value: -0.6608212}
+  - {label: "ex2 indemnity cons coef", value: 0.1879149}
+  - {label: "ex2 uninsure nonwhite coef", value: -0.2828627}
+  - {label: "ex2 uninsure nonwhite se", value: 0.3977302}
+  - {label: "ex2 uninsure cons coef", value: -1.754019}
+  - {label: "ex2 uninsure cons se", value: 0.1805145}
+  - {label: "ex3 indemnity nonwhite rrr", value: 0.516427}
+  - {label: "ex3 indemnity nonwhite rrr se", value: 0.1114099}
+  - {label: "ex3 indemnity cons rrr", value: 1.206731}
+  - {label: "ex3 indemnity cons rrr se", value: 0.1131483}
+  - {label: "ex3 uninsure nonwhite rrr", value: 0.7536233}
+  - {label: "ex3 uninsure nonwhite rrr se", value: 0.2997387}
+  - {label: "ex3 uninsure cons rrr", value: 0.1730769}
+  - {label: "ex3 uninsure cons rrr se", value: 0.0312429}
+  - {label: "log likelihood", value: -551.78348}
