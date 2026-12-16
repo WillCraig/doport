@@ -81,7 +81,7 @@ Unchecked items are the visible roadmap.
 - [x] `recode` (numeric ranges and value lists, `gen()`) — `else=` not supported
 - [x] `encode`, `decode` — note: `decode` uses labels from `label define`/`label values` in the do-file; labels stored inside the `.dta` are not read
 - [x] `destring` (`gen()`, `replace`, `ignore()`, `force`), `tostring`
-- [x] `merge` 1:1, 1:m, m:1 (`keepusing()`, `keep()`, `indicator()`)
+- [x] `merge` 1:1, 1:m, m:1, m:m (Stata positional matching with recycling), `update`/`replace`, `keepusing()`, `keep()` (incl. numeric codes), `generate()`/`indicator()`/`nogenerate`
 - [x] `append` (multiple `using()` files)
 - [x] `collapse` (common functions, `by()`)
 - [x] `reshape long` / `reshape wide` (+ `short` common forms) — existing `j()` variable not supported
@@ -89,7 +89,6 @@ Unchecked items are the visible roadmap.
 - [x] `preserve` / `restore`
 - [x] `cd`, `label define`/`values`/`data`/`variable` (tracked for `decode`; otherwise no output effect)
 - [x] `set seed` (fixes the NumPy seed), other `set` options ignored as no-ops
-- [ ] `merge` m:m, `update`/`replace` merge options
 - [ ] `mvdecode` / `mvencode`, `contract`, `fillin`, `joinby`
 - [ ] `reshape` with pre-existing `j()` / `by()` forms
 - [ ] Survey design declarations (`svyset`, `svy:` prefix)

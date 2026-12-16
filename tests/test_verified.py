@@ -62,6 +62,9 @@ def _prepare_data(fixture, download_dir: Path, workdir: Path) -> None:
         df.to_stata(workdir / out_name, write_index=False)
     else:
         (workdir / spec["filename"]).write_bytes(src.read_bytes())
+    for extra in fixture.get("extra_data") or []:
+        esrc = _download(extra["url"], download_dir / extra["filename"])
+        (workdir / extra["filename"]).write_bytes(esrc.read_bytes())
 
 
 def _run_fixture(fixture, download_dir: Path, tmp_path: Path):

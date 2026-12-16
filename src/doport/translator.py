@@ -1937,9 +1937,9 @@ class Translator:
         for k in keys:
             self._require_plain_var(k)
         filepart = rest[rtoks[using_idx].end :].strip()
-        self._check_options(options, {"keepusing", "nogenerate", "keep", "update", "replace", "indicator", "nokeep"})
-        if "update" in options or "replace" in options:
-            raise Unsupported("merge update/replace options are not supported")
+        self._check_options(options, {"keepusing", "nogenerate", "generate", "keep", "update", "replace", "indicator", "nokeep"})
+        if "replace" in options and "update" not in options:
+            raise Unsupported("merge replace requires update")
         if "nokeep" in options:
             raise Unsupported("merge nokeep is not supported")
         path_py = self._path_py(filepart)
@@ -1950,7 +1950,13 @@ class Translator:
                 self._require_plain_var(v)
             cols = list(dict.fromkeys(list(keys) + ku))
             lines.append(f"_right = _right[[c for c in {cols!r} if c in _right.columns]]")
-        lines.append(f"df = _merge_stata(df, _right, {keys!r}, {mtype!r})")
+        mkwargs = []
+        if "update" in options:
+            mkwargs.append("update=True")
+        if "replace" in options:
+            mkwargs.append("replace=True")
+        mkw = (", " + ", ".join(mkwargs)) if mkwargs else ""
+        lines.append(f"df = _merge_stata(df, _right, {keys!r}, {mtype!r}{mkw})")
         if "keep" in options:
             keep_raw = str(options["keep"]).strip().lower()
             mapping = {"master": 1, "using": 2, "match": 3}
@@ -1958,11 +1964,18 @@ class Translator:
             for w in re.split(r"[\s,]+", keep_raw):
                 if w in mapping:
                     vals.append(mapping[w])
+                elif w.isdigit() and 1 <= int(w) <= 5:
+                    if int(w) > 3 and "update" not in options and "replace" not in options:
+                        raise Unsupported(f"merge keep({w}) requires update")
+                    vals.append(int(w))
                 elif w:
                     raise Unsupported(f"merge keep({w}) is not supported")
             lines.append(f"df = df[df['_merge'].isin({vals!r})].reset_index(drop=True)")
         if "nogenerate" in options:
             lines.append("df = df.drop(columns=['_merge'], errors='ignore')")
+        elif "generate" in options:
+            gen = self._require_plain_var(str(options["generate"]).strip().strip('"'))
+            lines.append(f"df = df.rename(columns={{'_merge': {gen!r}}})")
         elif "indicator" in options:
             ind = self._require_plain_var(str(options["indicator"]).strip().strip('"'))
             lines.append(f"df = df.rename(columns={{'_merge': {ind!r}}})")
@@ -2268,6 +2281,23 @@ class Translator:
             # (a filename argument would be a different command use).
             raise Unsupported("describe with a varlist is not supported (bare describe only)")
         return ["_describe()"]
+
+    def cmd_list(self, text, toks, stmt):
+        body, options = self._body_and_options(text, toks)
+        self._check_options(options, {"sepby", "noheader", "header", "abbreviate", "nolabel"})
+        qual = self._split_qualifiers(body)
+        vars_ = self._var_tokens(qual["main"]) if qual["main"] else []
+        for v in vars_:
+            self._require_plain_var(v)
+        sepby_py = "None"
+        if "sepby" in options:
+            sv = self._var_tokens(str(options["sepby"]))
+            if len(sv) != 1:
+                raise Unsupported("list sepby() needs one variable")
+            sepby_py = repr(self._require_plain_var(sv[0]))
+        mask = self._mask_code(qual)
+        header_py = "False" if "noheader" in options else "True"
+        return [f"_print_list({vars_!r}, mask={mask}, sepby={sepby_py}, header={header_py})"]
 
     _SET_IGNORE = {
         "more", "graphics", "scheme", "matsize", "flavor", "type", "msg", "rmsg",
