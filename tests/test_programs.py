@@ -73,3 +73,20 @@ def test_program_with_exit_unverified(tmp_path):
     )
     _, _, res = exec_do(tmp_path, src, dataframes={"in.dta": sample_df()})
     assert res.unverified_count >= 1
+
+
+def test_program_local_does_not_clobber_caller_py_local(tmp_path):
+    src = (
+        'use "in.dta", clear\n'
+        "reg y x\n"
+        "local who = e(N)\n"
+        "program define setter\n"
+        "local who = 999\n"
+        "end\n"
+        "setter\n"
+        "display \"who=`who'\"\n"
+    )
+    ns, out, res = exec_do(tmp_path, src, dataframes={"in.dta": sample_df()})
+    assert res.unverified_count == 0
+    assert "who=7" in out
+    assert "who=999" not in out

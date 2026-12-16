@@ -213,3 +213,84 @@ def test_esttab_and_store_restore(tmp_path):
     csv_text = (tmp_path / "tab.csv").read_text()
     assert csv_text.startswith("variable,m1")
     assert ns["df"]["p1"].notna().all()
+
+
+def _pw_df():
+    rng = np.random.default_rng(11)
+    n = 80
+    x = rng.normal(size=n)
+    y = 1.0 + 2.0 * x + rng.normal(size=n)
+    w = rng.uniform(0.5, 3.0, size=n)
+    return pd.DataFrame({"y": y, "x": x, "w": w})
+
+
+def test_reg_pweight_robust_se(tmp_path):
+    # Stata: [pweight] implies robust (linearized) VCE by default.
+    df = _pw_df()
+    src = 'use "in.dta", clear\nreg y x [pweight=w]\n'
+    ns, _, res = exec_do(tmp_path, src, dataframes={"in.dta": df})
+    assert res.unverified_count == 0
+    y = df["y"].to_numpy(float)
+    X = np.column_stack([np.ones(len(df)), df["x"].to_numpy(float)])
+    w = df["w"].to_numpy(float)
+    wn = w * len(df) / w.sum()
+    bread = np.linalg.inv(X.T @ (X * wn[:, None]))
+    beta = bread @ (X * wn[:, None]).T @ y
+    e = y - X @ beta
+    meat = X.T @ (X * ((wn**2 * e**2)[:, None]))
+    V = bread @ meat @ bread * (len(df) / (len(df) - 2))  # HC1
+    gt_bse = np.sqrt(np.diag(V))
+    got = ns["_estimates"]["__last__"]
+    assert got["params"]["x"] == pytest.approx(beta[1], rel=1e-8)
+    assert got["bse"]["x"] == pytest.approx(gt_bse[1], rel=1e-8)
+    assert got["bse"]["_cons"] == pytest.approx(gt_bse[0], rel=1e-8)
+    # classical WLS SEs would be materially different
+    cw = sm.WLS(y, X, weights=wn).fit()
+    assert abs(got["bse"]["x"] - cw.bse[1]) > 0.005 * cw.bse[1]
+
+
+def test_reg_aweight_classical_se(tmp_path):
+    # [aweight] does NOT imply robust VCE: classical WLS SEs.
+    df = _pw_df()
+    src = 'use "in.dta", clear\nreg y x [aweight=w]\n'
+    ns, _, res = exec_do(tmp_path, src, dataframes={"in.dta": df})
+    assert res.unverified_count == 0
+    y = df["y"].to_numpy(float)
+    X = np.column_stack([np.ones(len(df)), df["x"].to_numpy(float)])
+    w = df["w"].to_numpy(float)
+    wn = w * len(df) / w.sum()
+    cw = sm.WLS(y, X, weights=wn).fit()
+    got = ns["_estimates"]["__last__"]
+    assert got["bse"]["x"] == pytest.approx(cw.bse[1], rel=1e-8)
+
+
+def test_logit_pweight_robust_se(tmp_path):
+    rng = np.random.default_rng(3)
+    n = 120
+    x = rng.normal(size=n)
+    p = 1 / (1 + np.exp(-(0.5 + x)))
+    yy = (rng.uniform(size=n) < p).astype(float)
+    w = rng.uniform(0.5, 2.5, size=n)
+    df = pd.DataFrame({"y": yy, "x": x, "w": w})
+    src = 'use "in.dta", clear\nlogit y x [pweight=w]\n'
+    ns, _, res = exec_do(tmp_path, src, dataframes={"in.dta": df})
+    assert res.unverified_count == 0
+    X = np.column_stack([np.ones(n), x])
+    gt = sm.GLM(yy, X, family=sm.families.Binomial(), freq_weights=w).fit(cov_type="HC0")
+    got = ns["_estimates"]["__last__"]
+    assert got["bse"]["x"] == pytest.approx(gt.bse[1], rel=1e-6)
+
+
+def test_esttab_star_strictest_threshold_wins(tmp_path):
+    df = est_df()
+    ns, out, res = exec_do(
+        tmp_path,
+        "use \"in.dta\", clear\n"
+        "eststo m1: reg y x, robust\n"
+        "esttab m1 using \"tab.tex\", replace se star(* 0.05 ** 0.01 *** 0.001)\n",
+        dataframes={"in.dta": df},
+    )
+    assert res.unverified_count == 0
+    tex = (tmp_path / "tab.tex").read_text()
+    # x is highly significant in est_df (p << 0.001): strictest symbol wins
+    assert "***" in tex

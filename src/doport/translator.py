@@ -48,6 +48,11 @@ FACTOR_COMP_RE = re.compile(
     r"^(?:(?P<kind>ib\d+|i\d*|bn\d*|b\d*|o|c)\.)?(?P<var>[A-Za-z_][A-Za-z0-9_]*)$"
 )
 
+_MAT_TOKEN_RE = re.compile(
+    r'"(?:[^"\\]|\\.)*"|__S\d+__|e\([bV]\)|\.\.|[A-Za-z_][A-Za-z0-9_]*'
+    r"|\d+\.\d+(?:[eE][-+]?\d+)?|\.\d+(?:[eE][-+]?\d+)?|\d+(?:[eE][-+]?\d+)?|[^\s]"
+)
+
 ALIASES = {
     "gen": "generate",
     "g": "generate",
@@ -62,9 +67,11 @@ ALIASES = {
     "qui": "quietly",
     "glo": "global",
     "loc": "local",
+    "mat": "matrix",
+    "eret": "ereturn",
 }
 
-PREFIXES = ("bysort", "by", "quietly", "noisily", "capture", "cap", "surely", "qui")
+PREFIXES = ("bysort", "by", "quietly", "noisily", "capture", "capt", "cap", "surely", "qui")
 BY_COMMANDS = {
     "generate",
     "replace",
@@ -148,13 +155,17 @@ class Translator:
         idx = 0
         while idx < len(stmts):
             stmt = stmts[idx]
-            # `program define` without braces: body runs until `end`.
-            # The whole definition is one unverified unit; its body must
-            # not be translated as top-level code.
+            # `program define NAME` (or bare `program NAME`) without braces:
+            # body runs until `end`. The whole definition is one unverified
+            # unit; its body must not be translated as top-level code.
             if (
                 not stmt.is_block
                 and stmt.text.strip()
-                and re.match(r"program\s+define\b", stmt.text.strip(), re.IGNORECASE)
+                and re.match(
+                    r"program\s+(?:define\b|(?!(?:drop|list|dir|exit)\b)[A-Za-z_])",
+                    stmt.text.strip(),
+                    re.IGNORECASE,
+                )
             ):
                 span = [stmt]
                 j = idx + 1
@@ -190,28 +201,61 @@ class Translator:
 
     # -- user programs (v1: positional/`args` names, inlined at call sites) --
 
+    @staticmethod
+    def _parse_syntax_spec(stmt_text: str):
+        rest = stmt_text.strip()
+        if rest.lower().startswith("syntax"):
+            rest = rest[len("syntax"):].strip()
+        optional = False
+        if rest.startswith("["):
+            if not rest.endswith("]"):
+                raise Unsupported(f"syntax spec {rest!r} is not supported")
+            optional = True
+            rest = rest[1:-1].strip()
+        if "," in rest:
+            raise Unsupported("syntax with options (min=/max=/etc.) is not supported")
+        parts = rest.split()
+        if len(parts) != 1:
+            raise Unsupported(f"syntax spec {stmt_text.strip()!r} is not supported (single namelist/varlist/anything/name only)")
+        spec = parts[0].lower()
+        if spec not in ("namelist", "varlist", "anything", "name"):
+            raise Unsupported(f"syntax {parts[0]!r} is not supported")
+        return {"name": spec, "optional": optional}
+
     def _register_program(self, header_text: str, body: list[Statement]) -> str:
         m = re.match(
-            r"program\s+define\s+([A-Za-z_][\w.]*)\s*(,.*)?$",
+            r"program\s+(?:define\s+)?([A-Za-z_][\w.]*)\s*(,.*)?$",
             header_text.strip(),
             re.IGNORECASE | re.DOTALL,
         )
         if not m:
             raise Unsupported("malformed program define header")
+        eclass = False
         if m.group(2):
-            raise Unsupported(
-                f"program define options ({m.group(2).strip()!r}) are not supported"
-            )
+            opts = [o.strip() for o in m.group(2).lstrip(",").split(",") if o.strip()]
+            bad = [o for o in opts if o.lower() != "eclass"]
+            if bad:
+                raise Unsupported(f"program define options ({m.group(2).strip()!r}) are not supported")
+            eclass = True
         name = m.group(1).lower()
         argnames: list[str] = []
         body = list(body)
+        syntax_spec = None
+        filtered = []
+        for s in body:
+            fwords = (s.header or s.text).strip().split()
+            if fwords and fwords[0].lower() == "syntax":
+                if syntax_spec is not None:
+                    raise Unsupported(f"program {name} has multiple syntax statements")
+                syntax_spec = self._parse_syntax_spec(s.text)
+                continue
+            filtered.append(s)
+        body = filtered
         for s in body:
             first = (s.header or s.text).strip().split()
             word = first[0].lower() if first else ""
-            if word in ("exit", "return", "ereturn"):
+            if word in ("exit", "return"):
                 raise Unsupported(f"program {name} uses '{word}', which is not supported")
-            if word == "syntax":
-                raise Unsupported(f"program {name} uses 'syntax', which is not supported")
             if word == "program":
                 raise Unsupported("nested program define is not supported")
             if word == "args":
@@ -223,7 +267,7 @@ class Translator:
                         raise Unsupported(f"bad program argument name {a!r}")
                 body = body[1:]
                 continue
-        self.programs[name] = {"argnames": argnames, "body": body}
+        self.programs[name] = {"argnames": argnames, "body": body, "syntax": syntax_spec, "eclass": eclass}
         return name
 
     @staticmethod
@@ -251,6 +295,12 @@ class Translator:
                 self.locals[str(i + 1)] = ("str", a)
             for i, nm in enumerate(prog["argnames"]):
                 self.locals[nm] = ("str", args[i] if i < len(args) else "")
+            syn = prog.get("syntax")
+            if syn:
+                if syn["name"] == "name":
+                    self.locals["name"] = ("str", args[0] if args else "")
+                else:
+                    self.locals[syn["name"]] = ("str", " ".join(args))
             self._program_depth += 1
             try:
                 lines, _ = self._stmts_raw(prog["body"])
@@ -258,7 +308,17 @@ class Translator:
                 self._program_depth -= 1
         finally:
             self.locals = saved
-        return [f"# program {name} {' '.join(args)} (inlined)".rstrip()] + lines
+        out = [f"# program {name} {' '.join(args)} (inlined)".rstrip()]
+        if saved:
+            self._sentinel_n += 1
+            sv = f"_Msv{self._sentinel_n}"
+            keys = sorted(saved)
+            out.append(f"{sv} = {{k: _M[k] for k in {keys!r} if k in _M}}")
+            out.extend(lines)
+            kv = f"_Mk{self._sentinel_n}"
+            out.append(f"for {kv} in {keys!r}: _M[{kv}] = {sv}[{kv}] if {kv} in {sv} else _M.pop({kv}, None)")
+            return out
+        return out + lines
 
     def _unverified_lines(self, stmt: Statement, reason: str) -> list[str]:
         original = stmt.original()
@@ -309,10 +369,10 @@ class Translator:
         prefixes = []
         rest = text.strip()
         while True:
-            m = re.match(r"(bysort|by|quietly|noisily|capture|cap|surely|qui)\b([^:]*):", rest)
+            m = re.match(r"(bysort|by|quietly|noisily|capture|capt|cap|surely|qui)\b([^:]*):", rest)
             if m:
                 kind = m.group(1)
-                kind = {"cap": "capture", "qui": "quietly"}.get(kind, kind)
+                kind = {"cap": "capture", "capt": "capture", "qui": "quietly"}.get(kind, kind)
                 prefixes.append((kind, m.group(2).strip()))
                 rest = rest[m.end() :].strip()
                 if not rest:
@@ -320,11 +380,11 @@ class Translator:
                 continue
             # colon-less form: `qui reg ...`, `cap confirm ...`
             m2 = re.match(
-                r"(quietly|qui|capture|cap|noisily|surely)\s+(?=[A-Za-z_][A-Za-z0-9_]*)", rest
+                r"(quietly|qui|capture|capt|cap|noisily|surely)\s+(?=[A-Za-z_][A-Za-z0-9_]*)", rest
             )
             if not m2:
                 break
-            kind = {"cap": "capture", "qui": "quietly"}.get(m2.group(1), m2.group(1))
+            kind = {"cap": "capture", "capt": "capture", "qui": "quietly"}.get(m2.group(1), m2.group(1))
             prefixes.append((kind, ""))
             rest = rest[m2.end() :].strip()
             if not rest:
@@ -341,8 +401,8 @@ class Translator:
             inner = self._with_prefixes(prefixes, rest, stmt, idx + 1)
             return ["with contextlib.redirect_stdout(io.StringIO()):"] + self._indent(inner)
         if kind == "capture":
-            inner = self._with_prefixes(prefixes, rest, stmt, idx + 1)
-            return ["try:"] + self._indent(inner) + ["except Exception:", "    pass"]
+            inner = self._with_prefixes(prefixes, rest, stmt, idx + 1) or ["pass"]
+            return ["_rc = 0", "try:"] + self._indent(inner) + ["except Exception:", "    _rc = 1"]
         if kind in ("by", "bysort"):
             byvars = self._var_tokens(args)
             for v in byvars:
@@ -872,12 +932,18 @@ class Translator:
             raise Unsupported(f"cannot parse weight [{weight_text}]")
         wtype, expr = m.group(1), m.group(2)
         notes = []
-        norm = {"aw": "aw", "aweight": "aw", "fw": "fw", "fweight": "fw"}.get(wtype, "aw")
+        norm = {
+            "aw": "aw",
+            "aweight": "aw",
+            "fw": "fw",
+            "fweight": "fw",
+            "pw": "pw",
+            "pweight": "pw",
+            "iw": "pw",
+            "iweight": "pw",
+        }.get(wtype, "aw")
         if wtype in ("pw", "pweight", "iw", "iweight"):
-            notes.append(
-                f"# note: [{wtype}=...] treated as aweight (point estimates match; "
-                "pweight SEs are approximate -- see README)"
-            )
+            notes.append(f"# note: [{wtype}=...] pweight (Stata default robust VCE in regression commands)")
         return norm, self._expr(expr), notes
 
     def _check_options(self, options: dict, allowed: set, ignore=()):
@@ -987,7 +1053,11 @@ class Translator:
         out = []
         for part in parts:
             if part in self.sentinels:
-                out.append("{" + self.sentinels[part] + "}")
+                code = self.sentinels[part]
+                if code.startswith(('f"', "f'")):
+                    out.append("{" + code + "}")
+                else:
+                    out.append("{_strval(" + code + ")}")
             else:
                 esc = (
                     part.replace("\\", "\\\\")
@@ -1088,7 +1158,34 @@ class Translator:
             return "len(df)"
         if name == "_pi":
             return "np.pi"
+        if name == "_rc":
+            return "_rc"
         return f"df[{name!r}]"
+
+    @staticmethod
+    def _unwrap_expr_node(node):
+        while not isinstance(node, Token):
+            ch = getattr(node, "children", None)
+            if ch is not None and len(ch) == 1:
+                node = ch[0]
+                continue
+            inner = [c for c in ch if not (isinstance(c, Token) and c.value in ("(", ")"))] if ch else []
+            if len(inner) == 1:
+                node = inner[0]
+                continue
+            break
+        return node
+
+    def _matrix_name_py(self, node) -> str:
+        node = self._unwrap_expr_node(node)
+        if isinstance(node, Token) and node.type == "NAME":
+            v = node.value
+            if v in self.sentinels:
+                return f"({self.sentinels[v]})"
+            if "__S" in v:
+                raise Unsupported(f"dynamic matrix name {v!r}")
+            return repr(v)
+        raise Unsupported("matrix name argument must be a plain name")
 
     def _token_py(self, tok: Token) -> str:
         v = tok.value
@@ -1187,6 +1284,27 @@ class Translator:
 
     def _walk_func(self, children) -> str:
         fname = children[0].value.lower()
+        if fname in ("colnumb", "rownumb", "rowsof", "colsof", "e", "r"):
+            raw = [
+                ch
+                for ch in children[1:]
+                if not (isinstance(ch, Token) and ch.value in (",", "(", ")"))
+            ]
+            if fname in ("e", "r"):
+                raw = [self._unwrap_expr_node(c) for c in raw]
+                if len(raw) != 1 or not (isinstance(raw[0], Token) and raw[0].type in ("NAME", "NUMBER")):
+                    raise Unsupported(f"{fname}() needs one plain name")
+                key = raw[0].value
+                if fname == "e" and key in ("b", "V"):
+                    return f"_e_matrix({key!r})"
+                return f"_{fname}.get({key!r})"
+            if fname in ("rowsof", "colsof"):
+                if len(raw) != 1:
+                    raise Unsupported(f"{fname}() needs one matrix name")
+                return f"_{fname}({self._matrix_name_py(raw[0])})"
+            if len(raw) != 2:
+                raise Unsupported(f"{fname}() needs a matrix name and a column/row name")
+            return f"_{fname}({self._matrix_name_py(raw[0])}, {self._walk_expr(raw[1])})"
         args = [
             self._walk_expr(ch)
             for ch in children[1:]
@@ -1311,7 +1429,7 @@ class Translator:
         if args and args[0] == "all":
             self.locals.clear()
             self.globals.clear()
-            lines += ["_estimates.clear()", "_M.clear()", "_r.clear()"]
+            lines += ["_estimates.clear()", "_M.clear()", "_r.clear()", "_matrices.clear()", "_rc = 0"]
         elif args:
             raise Unsupported("clear with arguments other than 'all' is not supported")
         return lines
@@ -2345,7 +2463,22 @@ class Translator:
             if folded is not None:
                 env[name] = ("str", folded)
                 return [f"_M[{name!r}] = {folded!r}"]
-            env[name] = ("py", f"({py})")
+            env[name] = ("py", f"_M.get({name!r}, '')")
+            return [f"_M[{name!r}] = ({py})"]
+        if after.startswith(":"):
+            ext = after[1:].strip()
+            m = re.match(r"([A-Za-z_][A-Za-z0-9_]*)\s*(.*)$", ext, re.DOTALL)
+            if not m:
+                raise Unsupported("malformed extended macro function")
+            fname = m.group(1).lower()
+            argstr = m.group(2).strip()
+            fnmap = {"coleq": "_coleq", "colfullnames": "_colfullnames", "rowfullnames": "_rowfullnames"}
+            if fname not in fnmap:
+                raise Unsupported(f"extended macro function :{fname} is not supported")
+            if "__S" in argstr or not VAR_RE.match(argstr):
+                raise Unsupported(f":{fname} needs a plain matrix name")
+            py = f"{fnmap[fname]}({argstr!r})"
+            env[name] = ("py", f"_M.get({name!r}, '')")
             return [f"_M[{name!r}] = ({py})"]
         # quoted string (single string token consuming the rest)
         atoks = lex_statement(after)
@@ -2353,7 +2486,7 @@ class Translator:
             content = self._decode_stata_string(atoks[0].value)
             if "{__S" in content or "__S" in content:
                 py = self._string_py(atoks[0].value)
-                env[name] = ("py", py)
+                env[name] = ("py", f"_M.get({name!r}, '')")
                 return [f"_M[{name!r}] = {py}"]
             env[name] = ("str", content)
             return [f"_M[{name!r}] = {content!r}"]
@@ -2402,6 +2535,352 @@ class Translator:
             self.locals[nm] = ("str", gen_name)
             lines.append(f"# tempvar {nm} -> {gen_name}")
         return lines
+
+    def cmd_tempname(self, text, toks, stmt):
+        body, options = self._body_and_options(text, toks)
+        names = self._var_tokens(body)
+        lines = []
+        for nm in names:
+            self.temp_n += 1
+            gen_name = f"__temp{self.temp_n}"
+            self.locals[nm] = ("str", gen_name)
+            lines.append(f"# tempname {nm} -> {gen_name}")
+        return lines
+
+    def cmd_gettoken(self, text, toks, stmt):
+        rest = text[toks[0].end :].strip()
+        rtoks = lex_statement(rest)
+        colon_idx = None
+        for i, t in enumerate(rtoks):
+            if t.depth == 0 and t.value == ":":
+                colon_idx = i
+                break
+        if colon_idx is None:
+            raise Unsupported("gettoken needs ':'")
+        names = [t.value for t in rtoks[:colon_idx] if t.type == "NAME"]
+        if not names or any(not VAR_RE.match(n) for n in names):
+            raise Unsupported("gettoken needs plain macro names before ':'")
+        src_toks = rtoks[colon_idx + 1 :]
+        if len(src_toks) != 1 or src_toks[0].type != "NAME":
+            raise Unsupported("gettoken source must be one macro name")
+        src = src_toks[0].value
+        if "__S" in src:
+            raise Unsupported("gettoken source is dynamic")
+        entry = self.locals.get(src)
+        if entry is not None and entry[0] == "str":
+            toks_list = entry[1].split()
+            lines = []
+            for i, nm in enumerate(names):
+                if i < len(names) - 1:
+                    val = toks_list[i] if i < len(toks_list) else ""
+                else:
+                    val = " ".join(toks_list[i:]) if i < len(toks_list) else ""
+                self.locals[nm] = ("str", val)
+                lines.append(f"_M[{nm!r}] = {val!r}")
+            return lines
+        lines = [f"_gettoken({names!r}, {src!r})"]
+        for nm in names:
+            self.locals[nm] = ("py", f"_M.get({nm!r}, '')")
+        return lines
+
+    def cmd_confirm(self, text, toks, stmt):
+        body, options = self._body_and_options(text, toks)
+        if options:
+            raise Unsupported("confirm with options is not supported")
+        words = body.strip().split()
+        if len(words) == 2 and words[0].lower() == "matrix" and VAR_RE.match(words[1]) and "__S" not in words[1]:
+            return [f"_confirm_matrix({words[1]!r})"]
+        raise Unsupported("only `confirm matrix name` is supported")
+
+    # -- matrix expressions ---------------------------------------------------
+    # RHS grammar: concatenation binds loosest (comma = horizontal,
+    # backslash = vertical), then +/-, then subscripts M[spec,spec],
+    # then primaries (names, e(b)/e(V), J(...), nullmat(...), numbers).
+
+    def _mat_tokenize(self, text):
+        toks = _MAT_TOKEN_RE.findall(text)
+        joined = "".join(toks)
+        if re.sub(r"\s+", "", text) != joined:
+            raise Unsupported(f"matrix expression {text!r} could not be tokenized")
+        return toks
+
+    def _mat_rhs_py(self, text):
+        self._mtoks = self._mat_tokenize(text)
+        self._mpos = 0
+        py = self._mat_parse_vcat()
+        if self._mpos != len(self._mtoks):
+            raise Unsupported(f"matrix expression {text!r}: trailing tokens")
+        return py
+
+    def _mat_peek(self):
+        return self._mtoks[self._mpos] if self._mpos < len(self._mtoks) else None
+
+    def _mat_next(self):
+        t = self._mtoks[self._mpos]
+        self._mpos += 1
+        return t
+
+    def _mat_expect(self, tok):
+        if self._mat_peek() != tok:
+            raise Unsupported(f"matrix expression: expected {tok!r}, found {self._mat_peek()!r}")
+        self._mpos += 1
+
+    def _mat_parse_vcat(self):
+        py = self._mat_parse_hcat()
+        while self._mat_peek() == "\\":
+            self._mat_next()
+            rhs = self._mat_parse_hcat()
+            py = f"_mat_vconcat({py}, {rhs})"
+        return py
+
+    def _mat_parse_hcat(self):
+        py = self._mat_parse_add()
+        while self._mat_peek() == ",":
+            self._mat_next()
+            rhs = self._mat_parse_add()
+            py = f"_mat_hconcat({py}, {rhs})"
+        return py
+
+    def _mat_parse_add(self):
+        py = self._mat_parse_postfix()
+        while self._mat_peek() in ("+", "-"):
+            op = self._mat_next()
+            rhs = self._mat_parse_postfix()
+            py = f"_mat_arith({py}, {op!r}, {rhs})"
+        return py
+
+    def _mat_parse_postfix(self):
+        py = self._mat_parse_primary()
+        while self._mat_peek() == "[":
+            self._mat_next()
+            rspec = self._mat_parse_spec()
+            self._mat_expect(",")
+            cspec = self._mat_parse_spec()
+            self._mat_expect("]")
+            py = f"_mat_subset({py}, {rspec}, {cspec})"
+        return py
+
+    def _mat_is_item_start(self, t):
+        return (
+            t == "-"
+            or t.startswith('"')
+            or bool(re.fullmatch(r"__S\d+__", t))
+            or bool(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", t))
+            or bool(re.fullmatch(r"\d+(\.\d*)?", t))
+        )
+
+    def _mat_parse_spec(self):
+        if self._mat_peek() == "..":
+            self._mat_next()
+            return '("all",)'
+        first = self._mat_parse_spec_item()
+        if first.startswith('("eq",') and self._mat_peek() in (",", "]"):
+            return first
+        if self._mat_peek() == "..":
+            self._mat_next()
+            second = self._mat_parse_spec_item()
+            return f'("range", {first}, {second})'
+        items = [first]
+        while True:
+            t = self._mat_peek()
+            if t is None or not self._mat_is_item_start(t):
+                break
+            items.append(self._mat_parse_spec_item())
+        return f'("list", [{", ".join(items)}])'
+
+    def _mat_parse_spec_item(self):
+        t = self._mat_next()
+        if t == "-":
+            t2 = self._mat_next()
+            if not re.fullmatch(r"\d+(\.\d*)?", t2):
+                raise Unsupported("matrix subscript: '-' needs a number")
+            return repr(-int(float(t2)))
+        if t.startswith('"'):
+            content = self._decode_stata_string(t)
+            m = re.fullmatch(r"\{(__S\d+__)\}(.*)|(__S\d+__)(.*)", content, re.DOTALL)
+            if m:
+                stok = m.group(1) or m.group(3)
+                suffix = m.group(2) if m.group(1) else m.group(4)
+                code = self.sentinels.get(stok)
+                if code is None:
+                    raise Unsupported("matrix subscript string has unknown dynamic content")
+                return f'("eq", ({code}) + {suffix!r})'
+            if "__S" in content:
+                raise Unsupported("matrix subscript string has dynamic content in unsupported position")
+            if content.endswith(":"):
+                return f'("eq", {content!r})'
+            return repr(content)
+        if re.fullmatch(r"__S\d+__", t):
+            code = self.sentinels.get(t)
+            if code is None:
+                raise Unsupported("matrix subscript has unknown dynamic content")
+            expr = f"({code})"
+            while self._mat_peek() in ("+", "-"):
+                save = self._mpos
+                op = self._mat_next()
+                nt = self._mat_peek()
+                if nt is not None and re.fullmatch(r"\d+(\.\d+)?", nt):
+                    self._mat_next()
+                    expr = f"{expr} {op} {nt}"
+                else:
+                    self._mpos = save
+                    break
+            return f'("expr", {expr})'
+        if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", t):
+            return repr(t)
+        if re.fullmatch(r"\d+(\.\d*)?", t):
+            fv = float(t)
+            if not fv.is_integer():
+                raise Unsupported("matrix subscript index must be an integer")
+            return repr(int(fv))
+        raise Unsupported(f"matrix subscript: unexpected token {t!r}")
+
+    def _mat_parse_arg_text(self):
+        parts = []
+        depth = 0
+        while True:
+            t = self._mat_peek()
+            if t is None:
+                raise Unsupported("matrix expression: unterminated '('")
+            if depth == 0 and t in (",", ")"):
+                break
+            if t in ("(", "["):
+                depth += 1
+            elif t in (")", "]"):
+                depth -= 1
+            parts.append(self._mat_next())
+        return " ".join(parts)
+
+    def _mat_parse_primary(self):
+        t = self._mat_peek()
+        if t is None:
+            raise Unsupported("matrix expression: unexpected end")
+        if t == "(":
+            self._mat_next()
+            py = self._mat_parse_vcat()
+            self._mat_expect(")")
+            return py
+        if t == "-":
+            self._mat_next()
+            inner = self._mat_parse_primary()
+            return f"_mat_arith(_mat_scalar(0.0), '-', {inner})"
+        self._mat_next()
+        if re.fullmatch(r"e\([bV]\)", t):
+            return f"_e_matrix({t[2]!r})"
+        if re.fullmatch(r"__S\d+__", t):
+            raise Unsupported("dynamic matrix operand is not supported")
+        if t.startswith('"'):
+            raise Unsupported("string literal is not a matrix")
+        if re.fullmatch(r"\d+(\.\d*)?([eE][-+]?\d+)?|\.\d+([eE][-+]?\d+)?", t):
+            return f"_mat_scalar({t!r})"
+        if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", t):
+            lname = t.lower()
+            if lname == "j" and self._mat_peek() == "(":
+                self._mat_next()
+                args = []
+                while True:
+                    args.append(self._mat_parse_arg_text())
+                    if self._mat_peek() == ",":
+                        self._mat_next()
+                        continue
+                    break
+                self._mat_expect(")")
+                if len(args) not in (2, 3):
+                    raise Unsupported("J() needs 2-3 arguments")
+                return f"_mat_J({', '.join(self._expr(a) for a in args)})"
+            if lname == "nullmat" and self._mat_peek() == "(":
+                self._mat_next()
+                nm = self._mat_next()
+                if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", nm):
+                    raise Unsupported("nullmat() needs a plain matrix name")
+                self._mat_expect(")")
+                return f"_mat_null({nm!r})"
+            if self._mat_peek() == "(":
+                raise Unsupported(f"matrix function {t}() is not supported")
+            return f"_mat_get({t!r})"
+        raise Unsupported(f"matrix expression: unexpected token {t!r}")
+
+    def cmd_matrix(self, text, toks, stmt):
+        rest = text[toks[0].end :].strip()
+        low = rest.lower()
+        for kw, full in (("rown", "rownames"), ("coln", "colnames")):
+            matched = None
+            for form in (full, kw):
+                if low.startswith(form) and (len(rest) == len(form) or rest[len(form)].isspace()):
+                    matched = form
+                    break
+            if matched is not None:
+                tail = rest[len(matched) :].strip()
+                ttoks = lex_statement(tail)
+                if len(ttoks) < 3 or ttoks[0].type != "NAME" or ttoks[1].value != "=":
+                    raise Unsupported(f"mat {kw} needs `name = names`")
+                mname = ttoks[0].value
+                if "__S" in mname:
+                    raise Unsupported("mat rown/coln name is dynamic")
+                rhs = tail[ttoks[1].end :].strip()
+                fn = "_mat_set_rownames" if kw == "rown" else "_mat_set_colnames"
+                if re.fullmatch(r"__S\d+__", rhs):
+                    code = self.sentinels.get(rhs)
+                    if code is None:
+                        raise Unsupported("mat rown/coln names have unknown dynamic content")
+                    return [f"{fn}({mname!r}, ({code}))"]
+                if "__S" in rhs:
+                    raise Unsupported("mat rown/coln names are dynamic")
+                return [f"{fn}({mname!r}, {rhs!r})"]
+        if low == "list" or low.startswith("list "):
+            nm = rest[4:].strip()
+            if not VAR_RE.match(nm) or "__S" in nm:
+                raise Unsupported("mat list needs a plain matrix name")
+            return [f"_mat_list({nm!r})"]
+        rtoks = lex_statement(rest)
+        if len(rtoks) < 3 or rtoks[0].type != "NAME" or rtoks[1].value != "=":
+            raise Unsupported("only `mat NAME = expr`, `mat rown/coln NAME = names`, and `mat list NAME` are supported")
+        mname = rtoks[0].value
+        if "__S" in mname:
+            raise Unsupported("matrix name is dynamic")
+        rhs = rest[rtoks[1].end :].strip()
+        return [f"_mat_set({mname!r}, {self._mat_rhs_py(rhs)})"]
+
+    def cmd_ereturn(self, text, toks, stmt):
+        body, options = self._body_and_options(text, toks)
+        if options:
+            raise Unsupported("ereturn with options is not supported")
+        words = body.strip().split(None, 1)
+        if not words:
+            raise Unsupported("ereturn needs a subcommand")
+        sub = words[0].lower()
+        rest = words[1] if len(words) > 1 else ""
+        if sub == "post":
+            names = rest.split()
+            if not (1 <= len(names) <= 2) or any("__S" in n or not VAR_RE.match(n) for n in names):
+                raise Unsupported("eret post needs one or two plain matrix names")
+            if len(names) == 1:
+                return [f"_eret_post({names[0]!r})"]
+            return [f"_eret_post({names[0]!r}, {names[1]!r})"]
+        if sub == "local":
+            ltoks = lex_statement(rest)
+            if len(ltoks) < 2 or ltoks[0].type != "NAME":
+                raise Unsupported("eret local needs a name and a value")
+            lname = ltoks[0].value
+            val_text = rest[ltoks[0].end :].strip()
+            vtoks = lex_statement(val_text)
+            if len(vtoks) == 1 and vtoks[0].type == "STRING":
+                py = self._string_py(val_text)
+            else:
+                py = f"_stringify({self._expr(val_text)})"
+            return [f"_eret_local({lname!r}, {py})"]
+        if sub == "scalar":
+            stoks = lex_statement(rest)
+            if len(stoks) < 2 or stoks[0].type != "NAME":
+                raise Unsupported("eret scalar needs a name and an expression")
+            sname = stoks[0].value
+            expr_text = rest[stoks[0].end :].strip()
+            if expr_text.startswith("="):
+                expr_text = expr_text[1:].strip()
+            if not expr_text:
+                raise Unsupported("eret scalar needs an expression")
+            return [f"_eret_scalar({sname!r}, ({self._expr(expr_text)}))"]
+        raise Unsupported(f"ereturn {sub} is not supported")
 
     def cmd_tempfile(self, text, toks, stmt):
         body, options = self._body_and_options(text, toks)
@@ -3591,6 +4070,8 @@ class Translator:
         rest = body[btoks[1].end :].strip()
         if kind == "local":
             rtoks = lex_statement(rest)
+            if len(rtoks) == 3 and rtoks[0].type == "STRING" and rtoks[1].value == ":" and rtoks[2].type == "NAME":
+                return [f"_est_add_local({name!r}, {self._string_py(rtoks[0].value)}, {rtoks[2].value!r})"]
             if len(rtoks) == 1 and rtoks[0].type == "STRING":
                 return [f"_est_add_local({name!r}, {self._string_py(rest)})"]
             raise Unsupported("estadd local needs a single quoted string")
@@ -3660,7 +4141,16 @@ class Translator:
         raise Unsupported("while loops are not supported (see roadmap)")
 
     def cmd_program(self, text, toks, stmt):
-        raise Unsupported("program commands are not supported (see roadmap)")
+        body, options = self._body_and_options(text, toks)
+        words = body.strip().split()
+        if not words:
+            raise Unsupported("program needs a subcommand")
+        sub = words[0].lower()
+        if sub == "drop":
+            for nm in words[1:]:
+                self.programs.pop(nm.lower(), None)
+            return ["pass"]
+        raise Unsupported(f"program {sub} is not supported")
 
     def cmd_capture(self, text, toks, stmt):
         raise Unsupported("bare capture without a command is not supported")
