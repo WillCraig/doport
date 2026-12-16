@@ -1,6 +1,6 @@
 # Stata manual [R] ivregress, Example 1: 2SLS (Stata 18 manual, p.7).
 # Model: ivregress 2sls rent pcturban (hsngval = faminc i.region) on hsng.dta (50 obs).
-# STATUS: pending - ivregress is not yet translated (expect UNVERIFIED); flips when implemented.
+# Also includes Example 2 LIML (manual p.8) as a second model in the same snippet.
 name: stata_manual_ivregress
 source: "Stata 18 [R] ivregress manual, Example 1 (p.7): https://www.stata.com/manuals18/rivregress.pdf (data: https://www.stata-press.com/data/r18/hsng.dta)"
 data:
@@ -9,7 +9,8 @@ data:
 stata: |
   use "hsng.dta", clear
   ivregress 2sls rent pcturban (hsngval = faminc i.region)
-status: pending
+  ivregress liml rent pcturban (hsngval = faminc i.region)
+status: active
 tol: {abs: 0.0001, rel: 0.001}
 expected:
   - {label: "hsngval coef", value: 0.0022398}
@@ -20,3 +21,11 @@ expected:
   - {label: "_cons se", value: 15.22839}
   - {label: "R-squared", value: 0.5989}
   - {label: "Wald chi2(2)", value: 90.76}
+  - {label: "LIML hsngval coef", value: 0.0026686}
+  - {label: "LIML hsngval se", value: 0.0004173}
+  - {label: "LIML pcturban coef", value: -0.1827391}
+  - {label: "LIML pcturban se", value: 0.3571132}
+  - {label: "LIML _cons coef", value: 117.6087}
+  - {label: "LIML _cons se", value: 17.22625}
+  - {label: "LIML R-squared", value: 0.4901}
+  - {label: "LIML Wald chi2(2)", value: 75.71}

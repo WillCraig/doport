@@ -105,7 +105,8 @@ Unchecked items are the visible roadmap.
 - [x] Standard errors: `robust`, `hc1`/`hc2`/`hc3`, and `cluster()` (single cluster variable) with Stata's small-sample corrections
 - [x] Weights: `aweight`, `fweight` — `pweight` is treated as an analytic weight, so its standard errors are approximate
 - [x] `test`, `testparm` (linear hypotheses)
-- [ ] `ivregress` / `ivreg2`, `nbreg`, `glm`, `mlogit`/`mprobit`, `cloglog`
+- [x] `ivregress 2sls` / `liml` — endogenous/instrument parentheses, `i.` instruments, `vce(robust)`/`vce(cluster var)`, `small`; `gmm`/`cue` estimators not supported
+- [ ] `nbreg`, `glm`, `mlogit`/`mprobit`, `cloglog`
 - [ ] `sem` / `gsem`, `mixed`, survival models (`stcox`, `streg`)
 - [ ] `xtreg` random effects / first differences, `xtlogit`
 - [ ] `bootstrap:` / `jackknife:` prefixes

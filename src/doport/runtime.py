@@ -22,6 +22,7 @@ import pandas as pd
 
 try:
     import statsmodels.api as sm
+    from scipy import linalg as _scipy_linalg
     from scipy import stats as _stats
     from statsmodels.miscmodels.ordinal_model import OrderedModel
 except Exception as _e:  # pragma: no cover
@@ -1635,11 +1636,196 @@ def _robust_discrete(rres, cluster_var, vce, sub):
     return rres
 
 
+def _fit_iv(yvar, specs, exog_specs, instr_specs, estimator="2sls", vce="unadjusted", cluster_var=None, weights=None, weight_type=None, add_const=True, level=95, sample_mask=None, small=False):
+    d = _df()
+    specs = list(specs)
+    needed = [yvar] + _spec_vars(specs) + _spec_vars(list(instr_specs)) + _spec_vars(list(exog_specs))
+    if cluster_var and cluster_var not in needed:
+        needed.append(cluster_var)
+    mask = pd.Series(True, index=d.index)
+    for c in needed:
+        mask &= d[c].notna()
+    if weights is not None:
+        wser = weights if isinstance(weights, pd.Series) else pd.Series(np.asarray(weights, dtype=float), index=d.index)
+        mask &= pd.to_numeric(wser, errors="coerce").notna()
+    else:
+        wser = None
+    if sample_mask is not None:
+        sm_arr = np.asarray(sample_mask, dtype=bool)
+        if len(sm_arr) == len(d):
+            mask &= pd.Series(sm_arr, index=d.index)
+    sub = d.loc[mask].copy()
+    levels_store: dict = {}
+    X, names, levels_store = _expand_terms(sub, specs, levels_store)
+    Zx, xnames, _ = _expand_terms(sub, list(exog_specs), {})
+    Zi, _zn, _ = _expand_terms(sub, list(instr_specs), {})
+    y = pd.to_numeric(sub[yvar], errors="coerce").to_numpy(dtype=float)
+    Xall = X.copy()
+    Zall = Zx.copy()
+    for c in Zi.columns:
+        Zall[c] = Zi[c].to_numpy()
+    if add_const:
+        Xall.insert(0, "_cons", 1.0)
+        Zall.insert(0, "_cons", 1.0)
+    all_names = list(Xall.columns)
+    keep_idx, dropped_all = _drop_collinear(Xall, all_names)
+    keep_names = [all_names[j] for j in keep_idx]
+    Xk_df = Xall.iloc[:, keep_idx]
+    z_keep_idx, _z_dropped = _drop_collinear(Zall, list(Zall.columns))
+    Zk_df = Zall.iloc[:, z_keep_idx]
+    Xo = Xk_df.to_numpy(dtype=float)
+    Zo = Zk_df.to_numpy(dtype=float)
+    n = len(sub)
+    if wser is not None:
+        wv = pd.to_numeric(wser.loc[sub.index], errors="coerce").to_numpy(dtype=float)
+        wv = wv * (n / wv.sum() if wv.sum() else 1.0)
+        sw = np.sqrt(wv)
+    else:
+        sw = np.ones(n)
+    yw = y * sw
+    Xw = Xo * sw[:, None]
+    Zw = Zo * sw[:, None]
+    Qz, _r = np.linalg.qr(Zw)
+    PzX = Qz @ (Qz.T @ Xw)
+    XtPzX = Xw.T @ PzX
+    XtPzX_inv = np.linalg.pinv(XtPzX)
+    # exogenous block of X (for LIML residualization): kept columns that are
+    # _cons or come from exog_specs
+    exog_names = set(xnames) | ({"_cons"} if add_const else set())
+    exog_pos = [j for j, nm in enumerate(keep_names) if nm in exog_names]
+    if estimator == "liml":
+        # Anderson-Rubin formulation on data residualized wrt the exogenous
+        # block: kappa = 1 + lambda_min of (W'PzW, W'MzW), W = [y, X_endog].
+        X1 = Xw[:, exog_pos]
+        Q1, _r1 = np.linalg.qr(X1)
+
+        def _resid(A):
+            return A - Q1 @ (Q1.T @ A)
+
+        endog_pos = [j for j in range(len(keep_names)) if j not in exog_pos]
+        if not endog_pos:
+            raise RuntimeError("ivregress liml: no endogenous regressors remain after collinearity drops")
+        Yr = np.column_stack([_resid(yw)] + [_resid(Xw[:, [j]]) for j in endog_pos])
+        z_excl = [j for j, nm in enumerate(Zall.columns) if nm not in exog_names and j in z_keep_idx]
+        z_excl_pos = [z_keep_idx.index(j) for j in z_excl]
+        if not z_excl_pos:
+            raise RuntimeError("ivregress liml: no excluded instruments")
+        Zr = _resid(Zw[:, z_excl_pos])
+        Qe, _r3 = np.linalg.qr(Zr)
+        A_mat = Yr.T @ (Qe @ (Qe.T @ Yr))
+        C_mat = Yr.T @ Yr - A_mat
+        evals, evecs = _scipy_linalg.eig(A_mat, C_mat)
+        ii = int(np.argmin(evals.real))
+        lam = float(evals[ii].real)
+        v = evecs[:, ii].real
+        if abs(v[0]) < 1e-12:
+            raise RuntimeError("ivregress liml: eigenvalue problem degenerate")
+        kap = 1.0 + lam
+        MzX = Xw - PzX
+        Wk_X = Xw - kap * MzX
+        Wk_y = yw - kap * (yw - Qz @ (Qz.T @ yw))
+        Ak = Xw.T @ Wk_X
+        bread_inv = np.linalg.pinv(Ak)
+        beta = bread_inv @ (Xw.T @ Wk_y)
+        meat_regressors = Wk_X
+    else:
+        beta = XtPzX_inv @ (PzX.T @ yw)
+        bread_inv = XtPzX_inv
+        meat_regressors = PzX
+    e_w = yw - Xw @ beta
+    e_o = y - Xo @ beta
+    k = len(keep_names)
+    df_resid = float(n - k)
+    if vce == "cluster" and cluster_var is not None:
+        groups = sub[cluster_var].to_numpy()
+        uniq = pd.unique(groups)
+        G = len(uniq)
+        scores = meat_regressors * e_w[:, None]
+        meat = pd.DataFrame(scores).groupby(groups).sum().to_numpy()
+        meat = meat.T @ meat
+        V = bread_inv @ meat @ bread_inv
+        factor = (G / (G - 1)) if G > 1 else 1.0
+        if small:
+            factor *= (n - 1) / df_resid if df_resid > 0 else 1.0
+        V = V * factor
+    elif vce in ("robust", "hc1", "hc2", "hc3"):
+        meat = meat_regressors.T @ (meat_regressors * (e_w**2)[:, None])
+        V = bread_inv @ meat @ bread_inv
+        if small:
+            V = V * (n / df_resid if df_resid > 0 else 1.0)
+    else:
+        if estimator == "liml":
+            sigma2 = float(e_w @ e_w) / (df_resid if small else n)
+            V = sigma2 * bread_inv
+        else:
+            sigma2 = float(e_w @ e_w) / (df_resid if small else n)
+            V = sigma2 * bread_inv
+    bse = np.sqrt(np.maximum(np.diag(V), 0.0))
+    with np.errstate(divide="ignore", invalid="ignore"):
+        tvals = beta / np.where(bse > 0, bse, np.nan)
+    if small:
+        pvals = 2 * _stats.t.sf(np.abs(tvals), df_resid)
+    else:
+        pvals = 2 * _stats.norm.sf(np.abs(tvals))
+    # public ordering: structural order (minus _cons), then _cons
+    ordered_idx = [j for j, nm in enumerate(keep_names) if nm != "_cons"] + ([keep_names.index("_cons")] if "_cons" in keep_names else [])
+    ordered_names = [keep_names[j] for j in ordered_idx]
+    params_s = pd.Series(beta[ordered_idx], index=ordered_names)
+    bse_s = pd.Series(bse[ordered_idx], index=ordered_names)
+    p_s = pd.Series(pvals[ordered_idx], index=ordered_names)
+    t_s = pd.Series(tvals[ordered_idx], index=ordered_names)
+    cov_s = pd.DataFrame(V[np.ix_(ordered_idx, ordered_idx)], index=ordered_names, columns=ordered_names)
+    slope_idx = [j for j in ordered_idx if keep_names[j] != "_cons"]
+    if slope_idx:
+        bs = beta[slope_idx]
+        Vs = V[np.ix_(slope_idx, slope_idx)]
+        try:
+            wald_stat = float(bs @ np.linalg.pinv(Vs) @ bs)
+        except Exception:
+            wald_stat = np.nan
+    else:
+        wald_stat = np.nan
+    wald_df = float(len(slope_idx))
+    if small:
+        f_stat = wald_stat / wald_df if wald_df else np.nan
+        f_pvalue = float(_stats.f.sf(f_stat, wald_df, df_resid)) if wald_df and df_resid > 0 else np.nan
+        wald_out = wald_p = None
+    else:
+        f_stat = f_pvalue = None
+        wald_out = wald_stat
+        wald_p = float(_stats.chi2.sf(wald_stat, wald_df)) if wald_df else np.nan
+    ss_tot = float(((y - y.mean()) ** 2).sum())
+    r2 = 1.0 - float(e_o @ e_o) / ss_tot if ss_tot else np.nan
+    fitted = pd.Series(Xo @ beta, index=sub.index)
+    res = {
+        "params": params_s, "bse": bse_s, "pvalues": p_s, "tvalues": t_s,
+        "cov": cov_s, "all_params": params_s, "nobs": int(n), "df_resid": df_resid,
+        "r2": r2, "family": "ivregress", "cmd_name": "ivregress", "yvar": yvar,
+        "specs": specs, "levels": levels_store, "fe_vars": [], "add_const": add_const,
+        "dropped": [nm for nm in dropped_all],
+        "sample": sub, "sample_index": list(sub.index), "fitted_sample": fitted,
+        "cluster_var": cluster_var, "vce": vce, "level": level, "panel_var": None,
+        "aldof": 0.0, "threshold_names": [],
+        "f_stat": f_stat, "f_pvalue": f_pvalue, "f_df_model": wald_df if small else 0,
+        "llr": None, "llr_pvalue": None, "llf": None,
+        "wald": wald_out, "wald_pvalue": wald_p, "wald_df": wald_df, "small": bool(small),
+    }
+    globals()["_last"] = res
+    globals()["_estimates"]["__last__"] = res
+    globals()["_e"] = _e_from(res)
+    return res
+
+
 def _print_est(res):
     fam = res.get("family", "")
     labels = {"ols": "reg", "logit": "logit", "probit": "probit", "poisson": "poisson", "ologit": "ologit"}
     print(labels.get(fam, fam))
     print(f"Number of obs = {res['nobs']}")
+    if res.get("wald") is not None and res["wald"] == res["wald"]:
+        print(
+            f"Wald chi2({res.get('wald_df', 0):.0f}) = {_fmt_num(res['wald'])} "
+            f"Prob > chi2 = {_fmt_num(res.get('wald_pvalue'))}"
+        )
     if res.get("f_stat") is not None and res["f_stat"] == res["f_stat"]:
         print(
             f"F({res.get('f_df_model', 0):.0f}, {res.get('df_resid', 0):.0f}) = "
@@ -1656,7 +1842,7 @@ def _print_est(res):
         print(f"Log likelihood = {_fmt_num(res['llf'])}")
     level = float(res.get("level", 95))
     alpha = 1 - level / 100.0
-    is_ols = fam == "ols"
+    is_ols = fam == "ols" or bool(res.get("small"))
     print(f"Coef. Std. Err. {'t' if is_ols else 'z'} {'P>|t|' if is_ols else 'P>|z|'} [{level:.0f}% Conf. Interval]")
     for nm in res["params"].index:
         coef = float(res["params"][nm])
