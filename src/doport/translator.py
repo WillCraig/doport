@@ -3977,9 +3977,13 @@ class Translator:
             fam_toks = self._var_tokens(str(options.get("family", "gaussian")))
             if not fam_toks:
                 raise Unsupported("glm family() needs a name")
-            fam_map = {"binomial": "binomial", "b": "binomial", "bin": "binomial", "poisson": "poisson", "p": "poisson", "pois": "poisson"}
+            fam_map = {
+                "binomial": "binomial", "b": "binomial", "bin": "binomial",
+                "poisson": "poisson", "p": "poisson", "pois": "poisson",
+                "gaussian": "gaussian", "normal": "gaussian", "gauss": "gaussian",
+            }
             if fam_toks[0].lower() not in fam_map:
-                raise Unsupported(f"glm family({fam_toks[0]}) is not supported (binomial/poisson only)")
+                raise Unsupported(f"glm family({fam_toks[0]}) is not supported (binomial/poisson/gaussian only)")
             glm_family = fam_map[fam_toks[0].lower()]
             denom_var = None
             if len(fam_toks) == 2:
@@ -3988,7 +3992,12 @@ class Translator:
                 denom_var = self._require_plain_var(fam_toks[1])
             elif len(fam_toks) > 2:
                 raise Unsupported("glm family() takes at most a family and a denominator variable")
-            glm_link = "logit" if glm_family == "binomial" else "log"
+            if glm_family == "binomial":
+                glm_link = "logit"
+            elif glm_family == "gaussian":
+                glm_link = "identity"
+            else:
+                glm_link = "log"
             power = 1.0
             if "link" in options:
                 link_toks = self._var_tokens(str(options["link"]))
@@ -4010,10 +4019,16 @@ class Translator:
                     glm_link = link_map[lname]
                 else:
                     raise Unsupported(f"glm link({link_toks[0]}) is not supported")
+            if glm_family == "gaussian" and glm_link != "identity":
+                raise Unsupported("glm family(gaussian) only supports link(identity) in this subset")
         qual = self._split_qualifiers(body)
         wtype, wpy, wnotes = self._weight_code(qual["weight"]) if qual["weight"] else (None, None, [])
         if wtype == "iweight":
             raise Unsupported("glm does not support iweights")
+        if glm_family == "gaussian" and qual["weight"]:
+            raise Unsupported("glm family(gaussian) with weights is not supported")
+        if glm_family == "gaussian" and ("offset" in options or "exposure" in options):
+            raise Unsupported("glm family(gaussian) offset()/exposure() is not supported")
         terms = self._var_tokens(qual["main"]) if qual["main"] else []
         if len(terms) < 2:
             raise Unsupported("glm needs a dependent variable and at least one regressor")

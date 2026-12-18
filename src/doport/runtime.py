@@ -3290,6 +3290,122 @@ def _glm_mu(res, xb):
     return link.inverse(np.asarray(xb, dtype=float))
 
 
+def _fit_glm_gaussian(yvar, specs, add_const=True, level=95, sample_mask=None, cmd_name="glm"):
+    """glm gaussian/identity (Stata default family): OLS point estimates,
+    OIM covariance scaled by Pearson chi2 / residual df (Stata's default
+    scale(x2) for continuous families), profile-normal log likelihood."""
+    d = _df()
+    specs = list(specs)
+    needed = [yvar] + _spec_vars(specs)
+    mask = pd.Series(True, index=d.index)
+    for c in needed:
+        mask &= d[c].notna()
+    if sample_mask is not None:
+        sm_arr = np.asarray(sample_mask, dtype=bool)
+        if len(sm_arr) == len(d):
+            mask &= pd.Series(sm_arr, index=d.index)
+    sub = d.loc[mask].copy()
+    levels_store: dict = {}
+    X, names, levels_store = _expand_terms(sub, specs, levels_store)
+    seen = set()
+    uniq_idx = []
+    for j, nm in enumerate(names):
+        if nm not in seen:
+            seen.add(nm)
+            uniq_idx.append(j)
+    Xv = X.to_numpy(dtype=float)[:, uniq_idx] if X.shape[1] else np.zeros((len(sub), 0))
+    slope_names = [names[j] for j in uniq_idx]
+    y = pd.to_numeric(sub[yvar], errors="coerce").to_numpy(dtype=float)
+    if not np.all(np.isfinite(y)):
+        raise RuntimeError("glm gaussian: dependent variable must be numeric")
+    full_cols = ([np.ones(len(sub))] if add_const else []) + [Xv[:, j] for j in range(Xv.shape[1])]
+    full_names = (["_cons"] if add_const else []) + slope_names
+    Mfull = np.column_stack(full_cols) if full_cols else np.zeros((len(sub), 0))
+    keep = _rank_keep(Mfull)
+    kept_names = [full_names[j] for j in keep]
+    dropped = [nm for nm in full_names if nm not in kept_names]
+    Xs = Mfull[:, keep] if keep else np.zeros((len(sub), 0))
+    if Xs.shape[1] == 0:
+        raise RuntimeError("glm gaussian: no regressors retained")
+    try:
+        fit = sm.GLM(y, Xs, family=sm.families.Gaussian(link=sm.families.links.Identity())).fit()
+    except Exception as exc:
+        raise RuntimeError("glm gaussian: estimation failed to converge") from exc
+    beta = np.asarray(fit.params, dtype=float)
+    if not np.all(np.isfinite(beta)):
+        raise RuntimeError("glm gaussian: estimation failed to converge")
+    mu = Xs @ beta
+    resid = y - mu
+    n = len(sub)
+    k = Xs.shape[1]
+    df_resid = float(n - k)
+    rss = float(resid @ resid)
+    deviance = rss
+    pearson = rss
+    scale = rss / df_resid if df_resid > 0 else np.nan
+    try:
+        XtX_inv = np.linalg.inv(Xs.T @ Xs)
+    except np.linalg.LinAlgError:
+        XtX_inv = np.linalg.pinv(Xs.T @ Xs)
+    Vk = scale * XtX_inv
+    bse_k = np.sqrt(np.maximum(np.diag(Vk), 0.0))
+    with np.errstate(divide="ignore", invalid="ignore"):
+        z_k = beta / np.where(bse_k > 0, bse_k, np.nan)
+    p_k = 2 * _stats.norm.sf(np.abs(z_k))
+    pos = {nm: i for i, nm in enumerate(kept_names)}
+    ordered = [nm for nm in slope_names if nm in pos] + (["_cons"] if "_cons" in pos else [])
+    params = pd.Series(dtype=float)
+    bse = pd.Series(dtype=float)
+    tvals = pd.Series(dtype=float)
+    pvals = pd.Series(dtype=float)
+    for nm in ordered:
+        i = pos[nm]
+        params[nm] = float(beta[i])
+        bse[nm] = float(bse_k[i])
+        tvals[nm] = float(z_k[i])
+        pvals[nm] = float(p_k[i])
+    oidx = [pos[nm] for nm in ordered]
+    cov = pd.DataFrame(Vk[np.ix_(oidx, oidx)], index=ordered, columns=ordered)
+    slope_pos = [i for i, nm in enumerate(ordered) if nm != "_cons"]
+    if slope_pos:
+        bs = beta[[pos[nm] for nm in ordered if nm != "_cons"]]
+        Vs = Vk[np.ix_([pos[nm] for nm in ordered if nm != "_cons"], [pos[nm] for nm in ordered if nm != "_cons"])]
+        try:
+            wald = float(bs @ np.linalg.solve(Vs, bs))
+        except np.linalg.LinAlgError:
+            wald = float(bs @ np.linalg.pinv(Vs) @ bs)
+        wald_df = float(len(slope_pos))
+        wald_p = float(_stats.chi2.sf(wald, wald_df))
+    else:
+        wald, wald_df, wald_p = np.nan, 0.0, np.nan
+    sigma2 = rss / n if n > 0 else np.nan
+    if n > 0 and sigma2 > 0:
+        llf = float(-0.5 * n * (np.log(2.0 * np.pi * sigma2) + 1.0))
+    elif n > 0:
+        llf = float(np.inf)
+    else:
+        llf = np.nan
+    res = {
+        "params": params, "bse": bse, "pvalues": pvals, "tvalues": tvals,
+        "cov": cov, "nobs": int(n), "df_resid": df_resid,
+        "r2": None, "family": "glm", "cmd_name": cmd_name,
+        "glm_family": "gaussian", "glm_link": "identity", "glm_power": 1.0,
+        "denom_var": None, "yvar": yvar, "specs": specs, "levels": levels_store,
+        "fe_vars": [], "add_const": add_const, "dropped": dropped,
+        "sample": sub, "sample_index": list(sub.index),
+        "fitted_sample": pd.Series(np.asarray(mu, dtype=float), index=sub.index),
+        "cluster_var": None, "vce": "unadjusted", "level": level,
+        "llf": llf, "ll0": None, "weighted": False,
+        "deviance": deviance, "pearson": pearson, "scale": float(scale),
+        "wald": wald, "wald_df": wald_df, "wald_pvalue": wald_p,
+        "llr": None, "f_stat": None,
+    }
+    globals()["_last"] = res
+    globals()["_estimates"]["__last__"] = res
+    globals()["_e"] = _e_from(res)
+    return res
+
+
 def _fit_glm(yvar, specs, glm_family="binomial", glm_link="logit", denom_var=None, power=1.0, weights=None, add_const=True, level=95, offset=None, sample_mask=None, recode_binary=False, cmd_name="glm"):
     """glm/cloglog for binomial (optional denominator) and poisson families.
 
@@ -3297,6 +3413,12 @@ def _fit_glm(yvar, specs, glm_family="binomial", glm_link="logit", denom_var=Non
     matrix (Stata's OIM), matching Stata for non-canonical links where
     Fisher scoring (statsmodels' default cov_params) differs.
     """
+    if glm_family == "gaussian":
+        if weights is not None or offset is not None or denom_var is not None or recode_binary:
+            raise RuntimeError("glm gaussian: weights/offset/denominator are not supported in this subset")
+        return _fit_glm_gaussian(
+            yvar, specs, add_const=add_const, level=level, sample_mask=sample_mask, cmd_name=cmd_name
+        )
     d = _df()
     specs = list(specs)
     needed = [yvar] + _spec_vars(specs) + ([denom_var] if denom_var else [])
@@ -3903,6 +4025,8 @@ def _print_est(res):
     if res.get("deviance") is not None and res["deviance"] == res["deviance"]:
         print(f"Deviance = {_fmt_num(res['deviance'])}")
         print(f"Pearson = {_fmt_num(res['pearson'])}")
+    if res.get("glm_family") == "gaussian" and res.get("scale") is not None and res["scale"] == res["scale"]:
+        print(f"Scale parameter = {_fmt_num(res['scale'])}")
     if res.get("r2_within") is not None and res["r2_within"] == res["r2_within"]:
         print(f"R2 within = {_fmt_num(res['r2_within'])}")
         print(f"R2 between = {_fmt_num(res['r2_between'])}")
