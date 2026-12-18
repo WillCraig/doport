@@ -2075,6 +2075,114 @@ class Translator:
             return [f"_putexcel_write([{specs_src}], fmt={fmt!r})"]
         return [f"_putexcel_write([{specs_src}])"]
 
+    # -- putdocx --------------------------------------------------------------
+
+    def _putdocx_run_fmt(self, options: dict) -> dict:
+        self._check_options(options, {"bold", "italic", "underline"})
+        fmt = {}
+        for name, val in options.items():
+            if val is not True:
+                raise Unsupported(f"putdocx option {name} takes no argument")
+            fmt[name] = True
+        return fmt
+
+    def _putdocx_paren_content(self, text: str) -> str:
+        s = text.strip()
+        toks = lex_statement(s)
+        if (
+            len(toks) < 3
+            or toks[0].type != "LPAR"
+            or toks[0].depth != 0
+            or toks[-1].type != "RPAR"
+            or toks[-1].depth != 0
+            or toks[0].start != 0
+            or toks[-1].end != len(s)
+        ):
+            raise Unsupported("putdocx expects a single parenthesized (...) content")
+        for t in toks[1:-1]:
+            if t.depth == 0 and t.type in ("LPAR", "RPAR"):
+                raise Unsupported("putdocx expects a single parenthesized (...) content")
+        inner = s[toks[0].end : toks[-1].start].strip()
+        if not inner:
+            raise Unsupported("putdocx: empty (...) content")
+        return inner
+
+    def _putdocx_table_cmd(self, rest: str, options: dict) -> list[str]:
+        if not rest:
+            raise Unsupported("putdocx table needs a table specification")
+        toks = lex_statement(rest)
+        eq_idx = self._find_top(toks, "=", 0)
+        if eq_idx is None:
+            raise Unsupported("putdocx table expects `name = (rows, cols)` or `name(i,j) = (contents)`")
+        lhs = rest[: toks[eq_idx].start].strip()
+        rhs = rest[toks[eq_idx].end :].strip()
+        mcell = re.fullmatch(r"([A-Za-z_][A-Za-z0-9_]*)\s*\(\s*(\d+)\s*,\s*(\d+)\s*\)", lhs)
+        if mcell:
+            fmt = self._putdocx_run_fmt(options)
+            name = mcell.group(1)
+            row, col = int(mcell.group(2)), int(mcell.group(3))
+            if row < 1 or col < 1:
+                raise Unsupported("putdocx table cell indices start at 1")
+            inner = self._putdocx_paren_content(rhs)
+            expr = self._expr(inner)
+            return [f"_putdocx_table_cell({name!r}, {row}, {col}, ({expr}), fmt={fmt!r})"]
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", lhs):
+            raise Unsupported("putdocx table has an unsupported table name")
+        if options:
+            raise Unsupported("putdocx table creation options are not supported")
+        inner = self._putdocx_paren_content(rhs)
+        parts = self._comma_segments(inner)
+        if len(parts) != 2:
+            raise Unsupported("putdocx table dimensions must be (rows, cols)")
+        dims = []
+        for part in parts:
+            if not re.fullmatch(r"\d+", part.strip()) or int(part) < 1:
+                raise Unsupported("putdocx table dimensions must be positive integer literals")
+            dims.append(int(part))
+        return [f"_putdocx_table({lhs!r}, {dims[0]}, {dims[1]})"]
+
+    def cmd_putdocx(self, text, toks, stmt):
+        body, options = self._body_and_options(text, toks)
+        if not body.strip():
+            raise Unsupported("putdocx requires a subcommand")
+        btoks = lex_statement(body)
+        if btoks[0].type != "NAME":
+            raise Unsupported("putdocx requires a subcommand")
+        sub = btoks[0].value.lower()
+        rest = body[btoks[0].end :].strip()
+        if sub == "clear":
+            if rest or options:
+                raise Unsupported("putdocx clear takes no arguments")
+            return ["_putdocx_clear()"]
+        if sub == "begin":
+            if rest or options:
+                raise Unsupported("putdocx begin options are not supported")
+            return ["_putdocx_begin()"]
+        if sub == "paragraph":
+            if rest or options:
+                raise Unsupported("putdocx paragraph options are not supported")
+            return ["_putdocx_paragraph()"]
+        if sub == "text":
+            fmt = self._putdocx_run_fmt(options)
+            inner = self._putdocx_paren_content(rest)
+            return [f"_putdocx_text(({self._expr(inner)}), fmt={fmt!r})"]
+        if sub == "table":
+            return self._putdocx_table_cmd(rest, options)
+        if sub == "save":
+            self._check_options(options, {"replace"})
+            if "replace" in options and options["replace"] is not True:
+                raise Unsupported("putdocx save replace takes no argument")
+            if not rest:
+                raise Unsupported("putdocx save needs a filename")
+            static = self._static_path_str(rest)
+            if static is not None:
+                ext = Path(static).suffix.lower()
+                if ext not in ("", ".docx"):
+                    raise Unsupported(f"putdocx save {ext} is not supported (.docx only)")
+            path_py = self._path_py(rest)
+            return [f"_putdocx_save({path_py}, replace={'replace' in options!r})"]
+        raise Unsupported(f"putdocx {sub} is not supported")
+
     def cmd_cd(self, text, toks, stmt):
         body, options = self._body_and_options(text, toks)
         if options:

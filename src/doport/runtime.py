@@ -43,6 +43,11 @@ except Exception:
     _openpyxl = None
 
 try:
+    import docx as _docx
+except Exception:
+    _docx = None
+
+try:
     import matplotlib as _matplotlib
     _matplotlib.use("Agg")
     from matplotlib.figure import Figure as _MplFigure
@@ -67,6 +72,7 @@ _panel_var = None
 _time_var = None
 _reshape_state = None
 _putexcel_state = None
+_putdocx_state = None
 _graph_state = None
 _margins_state = None
 
@@ -671,6 +677,142 @@ def _import_delimited(path, delimiter=None, varnames=1, stringcols=(), lowercase
             else:
                 d[c] = d[c].replace("", np.nan)
     return d.reset_index(drop=True)
+
+
+def _putdocx_require():
+    if _docx is None:
+        raise ImportError("putdocx needs python-docx; install doport[docx]")
+
+
+def _putdocx_state_get():
+    st = globals().get("_putdocx_state")
+    if st is None:
+        raise RuntimeError("putdocx: no document in memory; use putdocx begin first")
+    return st
+
+
+def _putdocx_str(v):
+    if isinstance(v, pd.Series):
+        v = v.iloc[0] if len(v) else np.nan
+    elif isinstance(v, np.ndarray):
+        v = v.reshape(-1)[0] if v.size else np.nan
+    if isinstance(v, np.generic):
+        v = v.item()
+    if v is None:
+        return ""
+    if isinstance(v, float) and np.isnan(v):
+        return ""
+    try:
+        if not isinstance(v, (str, bytes, bool)) and pd.isna(v):
+            return ""
+    except Exception:
+        pass
+    if isinstance(v, str):
+        return v
+    if isinstance(v, bool):
+        return "1" if v else "0"
+    if isinstance(v, (int, np.integer)):
+        return str(int(v))
+    if isinstance(v, (float, np.floating)):
+        return _fmt_num(v)
+    return str(v)
+
+
+def _putdocx_begin():
+    global _putdocx_state
+    _putdocx_require()
+    _putdocx_state = {"doc": _docx.Document(), "paragraph": None, "tables": {}}
+
+
+def _putdocx_clear():
+    global _putdocx_state
+    _putdocx_state = None
+
+
+def _putdocx_paragraph():
+    st = _putdocx_state_get()
+    p = st["doc"].add_paragraph()
+    st["paragraph"] = p
+    return p
+
+
+def _putdocx_apply_run(run, fmt):
+    fmt = fmt or {}
+    if fmt.get("bold"):
+        run.bold = True
+    if fmt.get("italic"):
+        run.italic = True
+    if fmt.get("underline"):
+        run.underline = True
+
+
+def _putdocx_text(value, fmt=None):
+    st = _putdocx_state_get()
+    p = st.get("paragraph")
+    if p is None:
+        raise RuntimeError("putdocx text: no current paragraph; use putdocx paragraph first")
+    run = p.add_run(_putdocx_str(value))
+    _putdocx_apply_run(run, fmt)
+    return run
+
+
+def _putdocx_table(name, nrows, ncols):
+    st = _putdocx_state_get()
+    for label, v in (("rows", nrows), ("cols", ncols)):
+        try:
+            f = float(v)
+        except Exception:
+            raise ValueError(f"putdocx table: {label} must be a positive integer")
+        if not np.isfinite(f) or f < 1 or f != int(f):
+            raise ValueError(f"putdocx table: {label} must be a positive integer")
+    nr, nc = int(nrows), int(ncols)
+    if name in st["tables"]:
+        raise ValueError(f"putdocx table: table {name!r} already exists")
+    t = st["doc"].add_table(rows=nr, cols=nc)
+    st["tables"][name] = t
+    st["paragraph"] = None
+    return t
+
+
+def _putdocx_table_cell(name, row, col, value, fmt=None):
+    st = _putdocx_state_get()
+    if name not in st["tables"]:
+        raise ValueError(f"putdocx table: table {name!r} not found")
+    t = st["tables"][name]
+    for label, v in (("row", row), ("col", col)):
+        try:
+            f = float(v)
+        except Exception:
+            raise ValueError(f"putdocx table: {label} must be a positive integer")
+        if not np.isfinite(f) or f < 1 or f != int(f):
+            raise ValueError(f"putdocx table: {label} must be a positive integer")
+    r, c = int(row), int(col)
+    if r > len(t.rows) or c > len(t.columns):
+        raise ValueError(f"putdocx table: cell ({r},{c}) is outside table {name!r}")
+    cell = t.cell(r - 1, c - 1)
+    p = cell.paragraphs[0]
+    for old_run in list(p.runs):
+        old_run._element.getparent().remove(old_run._element)
+    for extra_p in cell.paragraphs[1:]:
+        extra_p._element.getparent().remove(extra_p._element)
+    run = p.add_run(_putdocx_str(value))
+    _putdocx_apply_run(run, fmt)
+    return cell
+
+
+def _putdocx_save(filename, replace=False):
+    st = _putdocx_state_get()
+    fn = _stata_path(filename)
+    if not fn:
+        raise ValueError("putdocx save: missing filename")
+    ext = os.path.splitext(fn)[1]
+    if ext == "":
+        fn = fn + ".docx"
+    elif ext.lower() != ".docx":
+        raise ValueError("putdocx: only .docx files are supported")
+    if os.path.exists(fn) and not replace:
+        raise FileExistsError(f"putdocx: file {fn} already exists; use replace")
+    st["doc"].save(fn)
 
 
 def _putexcel_bounds(ref):

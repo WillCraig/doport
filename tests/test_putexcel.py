@@ -3,7 +3,8 @@
 The supported subset writes .xlsx cells/ranges from scalar Stata expressions,
 applies a small formatting subset, and leaves the rest of putexcel (matrices,
 formulas, returned results, images, etable, borders/fills, dates, ...) as
-UNVERIFIED. putdocx and putpdf are intentionally unsupported.
+UNVERIFIED. putpdf is intentionally unsupported; see tests/test_putdocx.py
+for the putdocx subset.
 """
 
 import openpyxl
@@ -181,7 +182,7 @@ def test_putexcel_set_unsupported_forms_are_unverified():
         assert res.unverified_count == 1, line
 
 
-def test_putdocx_and_putpdf_remain_unsupported():
-    res = translate_text("putdocx clear\nputpdf clear\n")
-    assert res.unverified_count == 2
-    assert res.code.count("# UNVERIFIED (") == 2
+def test_putpdf_remains_unsupported():
+    res = translate_text("putpdf clear\n")
+    assert res.unverified_count == 1
+    assert res.code.count("# UNVERIFIED (") == 1
