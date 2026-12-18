@@ -1,6 +1,7 @@
 """estpost tabstat, estadd local/scalar, esttab cells() (tabstat subset)."""
 
 import numpy as np
+import pandas as pd
 import pytest
 
 from conftest import exec_do, sample_df
@@ -72,3 +73,124 @@ def test_estpost_by_unverified(tmp_path):
     )
     _, _, res = exec_do(tmp_path, src, dataframes={"in.dta": sample_df()})
     assert res.unverified_count >= 1
+
+
+def test_estpost_tabstat_all_stats_pandas_ground_truth(tmp_path):
+    df = sample_df()
+    src = (
+        'use "in.dta", clear\n'
+        "estpost tabstat x y, c(stat) stat(mean sd count min max sum median)\n"
+    )
+    ns, _, res = exec_do(tmp_path, src, dataframes={"in.dta": df})
+    assert res.unverified_count == 0
+    stats = ns["_last"]["stats"]
+    assert set(stats) == {"mean", "sd", "count", "min", "max", "sum", "median"}
+    for v in ("x", "y"):
+        s = pd.to_numeric(df[v], errors="coerce")
+        assert stats["mean"][v] == pytest.approx(s.mean())
+        assert stats["sd"][v] == pytest.approx(s.std(ddof=1))
+        assert stats["count"][v] == float(s.notna().sum())
+        assert stats["min"][v] == pytest.approx(s.min())
+        assert stats["max"][v] == pytest.approx(s.max())
+        assert stats["sum"][v] == pytest.approx(s.sum())
+        assert stats["median"][v] == pytest.approx(s.median())
+
+
+def test_estpost_tabstat_full_option_names_and_default_stat(tmp_path):
+    df = sample_df()
+    src = (
+        'use "in.dta", clear\n'
+        "estpost tabstat y, columns(statistics)\n"
+    )
+    ns, _, res = exec_do(tmp_path, src, dataframes={"in.dta": df})
+    assert res.unverified_count == 0
+    assert set(ns["_last"]["stats"]) == {"mean"}
+    assert ns["_last"]["stats"]["mean"]["y"] == pytest.approx(df["y"].mean())
+
+    src2 = (
+        'use "in.dta", clear\n'
+        "estpost tabstat y, columns(statistics) statistics(mean sd)\n"
+    )
+    ns2, _, res2 = exec_do(tmp_path, src2, dataframes={"in.dta": df})
+    assert res2.unverified_count == 0
+    assert set(ns2["_last"]["stats"]) == {"mean", "sd"}
+    assert ns2["_last"]["stats"]["sd"]["y"] == pytest.approx(df["y"].std(ddof=1))
+
+
+@pytest.mark.parametrize(
+    "stmt",
+    [
+        "estpost tabstat y",
+        "estpost tabstat y, c(col) stat(mean)",
+        "estpost tabstat y, c(stat) stat(variance)",
+        "estpost tabstat y, c(stat) stat(mean) level(90)",
+        "estpost tabstat y, c(stat) stat(mean) listwise",
+    ],
+)
+def test_estpost_tabstat_unsupported_forms_unverified(tmp_path, stmt):
+    src = 'use "in.dta", clear\n' + stmt + "\n"
+    _, _, res = exec_do(tmp_path, src, dataframes={"in.dta": sample_df()})
+    assert res.unverified_count == 1
+
+
+def test_estadd_scalar_and_local_colon_target(tmp_path):
+    src = (
+        'use "in.dta", clear\n'
+        "eststo m1: reg y x\n"
+        "eststo m2: reg y x, robust\n"
+        "estadd scalar extra = 42 : m1\n"
+        'estadd local note "yes" : m2\n'
+    )
+    ns, _, res = exec_do(tmp_path, src, dataframes={"in.dta": sample_df()})
+    assert res.unverified_count == 0
+    m1 = ns["_estimates"]["m1"]
+    m2 = ns["_estimates"]["m2"]
+    assert m1["scalars"]["extra"] == 42.0
+    assert "extra" not in m2.get("scalars", {})
+    assert m2["locals"]["note"] == "yes"
+    assert "note" not in m1.get("locals", {})
+
+
+def test_estadd_scalar_unsupported_target_unverified(tmp_path):
+    src = (
+        'use "in.dta", clear\n'
+        "reg y x\n"
+        "estadd scalar extra = 42 : *\n"
+    )
+    _, _, res = exec_do(tmp_path, src, dataframes={"in.dta": sample_df()})
+    assert res.unverified_count == 1
+
+
+def test_esttab_cells_scalars_and_default_n(tmp_path):
+    df = sample_df()
+    src = (
+        'use "in.dta", clear\n'
+        "estpost tabstat x y, c(stat) stat(mean sd count)\n"
+        'estadd local mark "\\checkmark"\n'
+        "estadd scalar extra = 12.5\n"
+        'esttab using "t.tex", replace cells("mean(fmt(2)) sd(fmt(2))") '
+        'scalars("mark Mark" "extra Extra")\n'
+        'esttab using "t.csv", replace cells("mean(fmt(2))") '
+        'scalars("extra Extra") noobs\n'
+    )
+    ns, _, res = exec_do(tmp_path, src, dataframes={"in.dta": df})
+    assert res.unverified_count == 0
+    text = (tmp_path / "t.tex").read_text()
+    assert f"{df['x'].mean():.2f}" in text
+    assert "Mark & \\checkmark \\\\" in text
+    assert "Extra & 12.5 \\\\" in text
+    assert r"\(N\) & 7 \\" in text  # min non-missing count across x (7) and y (8)
+    csv_text = (tmp_path / "t.csv").read_text()
+    assert "Extra,12.5" in csv_text
+    assert "N," not in csv_text
+
+
+def test_esttab_cells_noobs_suppresses_n(tmp_path):
+    src = (
+        'use "in.dta", clear\n'
+        "estpost tabstat x y, c(stat) stat(mean sd)\n"
+        'esttab using "t.tex", replace cells("mean(fmt(2))") noobs\n'
+    )
+    _, _, res = exec_do(tmp_path, src, dataframes={"in.dta": sample_df()})
+    assert res.unverified_count == 0
+    assert r"\(N\)" not in (tmp_path / "t.tex").read_text()
