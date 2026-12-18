@@ -70,7 +70,14 @@ ALIASES = {
     "loc": "local",
     "mat": "matrix",
     "eret": "ereturn",
+    "hist": "histogram",
 }
+
+_GRAPH_DISPLAY_OPTIONS = frozenset({
+    "title", "subtitle", "xtitle", "ytitle", "note", "caption",
+    "legend", "scheme", "xsize", "ysize", "graphregion", "plotregion",
+    "xlabel", "ylabel",
+})
 
 _PUTEXCEL_NFORMATS = {
     "number": "0",
@@ -1635,6 +1642,160 @@ class Translator:
         path_py = self._path_py(filepart)
         expr = "df" + (f"[{varlist!r}]" if varlist else "")
         return [f"{expr}.to_csv(_stata_path({path_py}), sep={delim!r}, index=False)"]
+
+    # -- graphs --------------------------------------------------------------
+
+    def _graph_check_options(self, options, allowed):
+        for name in options:
+            if name in allowed or name in _GRAPH_DISPLAY_OPTIONS:
+                continue
+            raise Unsupported(f"graph option {name}() is not supported")
+
+    def _graph_expr_option(self, options, name):
+        val = options[name]
+        if val is True or not str(val).strip():
+            raise Unsupported(f"graph option {name}() needs a numeric argument")
+        return self._expr(str(val))
+
+    def _twoway_plot_impl(self, kind, rest, options):
+        kind = kind.lower()
+        if kind not in ("scatter", "line", "connected", "bar"):
+            raise Unsupported(f"twoway {kind} is not supported")
+        qual = self._split_qualifiers(rest)
+        if qual["weight"]:
+            raise Unsupported(f"twoway {kind} with weights is not supported")
+        vars_ = self._var_tokens(qual["main"]) if qual["main"].strip() else []
+        if len(vars_) != 2:
+            raise Unsupported(f"twoway {kind} requires exactly one y variable and one x variable")
+        for v in vars_:
+            self._require_plain_var(v)
+        allowed = set()
+        if kind in ("line", "connected"):
+            allowed = {"sort", "cmissing"}
+        elif kind == "bar":
+            allowed = {"vertical", "horizontal", "base", "barwidth", "baroffset"}
+        self._graph_check_options(options, allowed)
+        kwargs = []
+        mask = self._mask_code(qual)
+        if mask:
+            kwargs.append(f"mask={mask}")
+        if kind in ("line", "connected"):
+            sort_flag = False
+            if "sort" in options:
+                if options["sort"] is not True:
+                    raise Unsupported("twoway sort(varlist) is not supported")
+                sort_flag = True
+            cmissing_flag = True
+            if "cmissing" in options:
+                val = options["cmissing"]
+                if not isinstance(val, str) or val.strip().lower() not in ("y", "n"):
+                    raise Unsupported("twoway cmissing() must be y or n")
+                cmissing_flag = val.strip().lower() == "y"
+            kwargs += [f"sort={sort_flag!r}", f"cmissing={cmissing_flag!r}"]
+        if kind == "bar":
+            if "vertical" in options and options["vertical"] is not True:
+                raise Unsupported("twoway bar vertical takes no argument")
+            if "horizontal" in options and options["horizontal"] is not True:
+                raise Unsupported("twoway bar horizontal takes no argument")
+            if "vertical" in options and "horizontal" in options:
+                raise Unsupported("twoway bar vertical and horizontal conflict")
+            if "base" in options:
+                kwargs.append(f"base=({self._graph_expr_option(options, 'base')})")
+            if "barwidth" in options:
+                kwargs.append(f"barwidth=({self._graph_expr_option(options, 'barwidth')})")
+            if "baroffset" in options:
+                kwargs.append(f"baroffset=({self._graph_expr_option(options, 'baroffset')})")
+            kwargs.append(f"horizontal={'horizontal' in options!r}")
+        tail = ", " + ", ".join(kwargs) if kwargs else ""
+        return [f"_graph_twoway({kind!r}, {vars_[0]!r}, {vars_[1]!r}{tail})"]
+
+    def cmd_twoway(self, text, toks, stmt):
+        body, options = self._body_and_options(text, toks)
+        btoks = lex_statement(body)
+        if not btoks:
+            raise Unsupported("twoway needs a plottype")
+        kind = btoks[0].value.lower()
+        rest = body[btoks[0].end:].strip()
+        return self._twoway_plot_impl(kind, rest, options)
+
+    def cmd_scatter(self, text, toks, stmt):
+        body, options = self._body_and_options(text, toks)
+        return self._twoway_plot_impl("scatter", body, options)
+
+    def cmd_line(self, text, toks, stmt):
+        body, options = self._body_and_options(text, toks)
+        return self._twoway_plot_impl("line", body, options)
+
+    def _graph_export_impl(self, rest, options):
+        self._check_options(options, {"replace"})
+        if not rest.strip():
+            raise Unsupported("graph export needs a filename")
+        path_py = self._path_py(rest)
+        static = self._static_path_str(rest)
+        if static is not None:
+            ext = Path(static).suffix.lower()
+            if ext not in (".png", ".pdf", ".svg"):
+                raise Unsupported(
+                    f"graph export {ext or 'filename without suffix'} is not supported (png/pdf/svg only)"
+                )
+        return [f"_graph_export({path_py}, replace={'replace' in options!r})"]
+
+    def cmd_graph(self, text, toks, stmt):
+        body, options = self._body_and_options(text, toks)
+        btoks = lex_statement(body)
+        if not btoks:
+            raise Unsupported("graph needs a subcommand")
+        sub = btoks[0].value.lower()
+        rest = body[btoks[0].end:].strip()
+        if sub == "twoway":
+            tt = lex_statement(rest)
+            if not tt:
+                raise Unsupported("graph twoway needs a plottype")
+            kind = tt[0].value.lower()
+            return self._twoway_plot_impl(kind, rest[tt[0].end:].strip(), options)
+        if sub == "export":
+            return self._graph_export_impl(rest, options)
+        raise Unsupported(f"graph {sub} is not supported")
+
+    def cmd_histogram(self, text, toks, stmt):
+        body, options = self._body_and_options(text, toks)
+        qual = self._split_qualifiers(body)
+        if qual["weight"]:
+            raise Unsupported("histogram with weights is not supported")
+        vars_ = self._var_tokens(qual["main"]) if qual["main"].strip() else []
+        if len(vars_) != 1:
+            raise Unsupported("histogram requires exactly one variable")
+        v = vars_[0]
+        self._require_plain_var(v)
+        allowed = {"bins", "bin", "width", "start", "density", "fraction", "frequency", "freq", "percent"}
+        self._graph_check_options(options, allowed)
+        if ("bins" in options or "bin" in options) and "width" in options:
+            raise Unsupported("histogram bins() and width() are alternatives")
+        if "bins" in options and "bin" in options:
+            raise Unsupported("histogram bins() specified twice")
+        scales = [k for k in ("density", "fraction", "frequency", "freq", "percent") if k in options]
+        if len(scales) > 1:
+            raise Unsupported("histogram scale options conflict")
+        scale = "density"
+        if scales:
+            sc = scales[0]
+            if options[sc] is not True:
+                raise Unsupported(f"histogram {sc} takes no argument")
+            scale = "frequency" if sc in ("frequency", "freq") else sc
+        kwargs = []
+        mask = self._mask_code(qual)
+        if mask:
+            kwargs.append(f"mask={mask}")
+        if "bins" in options:
+            kwargs.append(f"bins=({self._graph_expr_option(options, 'bins')})")
+        elif "bin" in options:
+            kwargs.append(f"bins=({self._graph_expr_option(options, 'bin')})")
+        if "width" in options:
+            kwargs.append(f"width=({self._graph_expr_option(options, 'width')})")
+        if "start" in options:
+            kwargs.append(f"start=({self._graph_expr_option(options, 'start')})")
+        kwargs.append(f"scale={scale!r}")
+        return [f"_graph_histogram({v!r}, " + ", ".join(kwargs) + ")"]
 
     # -- putexcel -------------------------------------------------------------
 

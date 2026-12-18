@@ -23,6 +23,7 @@ Requires Python 3.11+. Optional extras:
 
 - `pip install "doport[fe]"` — pyfixest, for `reghdfe` multi-way fixed effects
 - `pip install "doport[excel]"` — openpyxl, for `import excel` and `putexcel`
+- `pip install "doport[graphs]"` — matplotlib, for `twoway`, `histogram`, and `graph export`
 - `pip install "doport[all]"` — everything
 
 From source: `pip install -e ".[dev]"` (also installs pytest and the test dependencies).
@@ -127,7 +128,7 @@ Unchecked items are the visible roadmap.
 - [x] `esttab` / `estout` / `outreg2` — TeX, CSV, and display tables; `keep()`/`drop()` (with wildcards), `b(%fmt)`, `se`, star thresholds, `scalars()`, `mtitles()`, `dec()`, `noconstant`, `append` — `cells()` supported only for `estpost tabstat` results (below), Excel/Word styles, `booktabs` styling options beyond display-ignored cosmetics not supported
 - [x] `putexcel` (partial: `set` with `sheet()`/`modify`/`replace`/`sheet(..., replace)`, `A1`/range assignments of scalar expressions, `merge`, `nformat()` (named subset or quoted Excel format), `bold`/`italic`/`underline`/`strikeout`, horizontal/vertical alignment, `txtwrap`; needs the `excel` extra — `matrix()`, `formula()`, `etable`, returned results, `image()`, `open`/`save`/`using`, borders/fills/fonts, `overwritefmt`, and date options not supported) — `putdocx`/`putpdf` not supported
 - [x] `estpost tabstat` (partial: `c(stat)`/`columns(statistics)` required — Stata's default `columns(variables)` not supported — `statistics(mean sd count min max sum median)` (default `mean`), weights; `by()`/`fast` not supported) and `estadd local`/`scalar` (single stored-estimate target via `: estname`, usable via `esttab scalars()`)
-- [ ] Graphs (`twoway`, `histogram`, `graph`, `coefplot`, `marginsplot`, `grstyle`)
+- [x] Graphs (partial: `twoway scatter`/`line`/`connected`/`bar` (one y vs one x, `if`/`in`, line `sort`/`cmissing()`, bar `base()`/`barwidth()`/`baroffset()`/`horizontal`), `histogram` (continuous: default `bins` rule, `bins()`/`bin()`/`width()`/`start()`, `density`/`fraction`/`frequency`/`percent`, `if`/`in`), and `graph export` to PNG/PDF/SVG with `replace`; needs the `graphs` extra — weights, multiple y variables/overlaid plots, `histogram` `discrete`/density overlays/`by()`, other `graph` subcommands, `coefplot`/`marginsplot`/`grstyle` not supported; titling/legend/axis-label/scheme options are accepted as display-only no-ops)
 
 ### Programming and macros
 
