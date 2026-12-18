@@ -3732,7 +3732,91 @@ def _margins_cat(res, var, sample, values=None):
     return out
 
 
+def _margins_factor_levels(res, var):
+    """Return (levels, base) if var entered the last model as a factor."""
+    specs = res.get("specs") or []
+    is_factor = False
+    base = None
+    for spec in specs:
+        if spec[0] == "i" and spec[1] == var:
+            is_factor = True
+            if len(spec) > 2 and spec[2] is not None and base is None:
+                base = spec[2]
+        elif spec[0] == "inter":
+            for comp in spec[1]:
+                if comp[0] == "i" and comp[1] == var:
+                    is_factor = True
+                    if len(comp) > 2 and comp[2] is not None and base is None:
+                        base = comp[2]
+    if not is_factor:
+        return None
+    levels = res.get("levels", {}).get(var)
+    if levels is None:
+        levels = _sorted_levels(res["sample"][var])
+    levels = list(levels)
+    if not levels:
+        return levels, base
+    base_level = levels[0]
+    if base is not None:
+        for lv in levels:
+            if lv == base or str(lv) == str(base):
+                base_level = lv
+                break
+    return levels, base_level
+
+
+def _margins_dydx_factor(res, var, sample, levels, base_level):
+    """Average discrete change from the base level for a factor variable."""
+    if res.get("svy"):
+        raise ValueError("margins after svy: estimation is not supported by doport")
+    fam = res.get("family")
+    if fam == "ologit":
+        raise ValueError("margins after ologit is not supported by doport")
+    names = list(res["params"].index)
+    base = res["params"].astype(float)
+    V = res["cov"].reindex(index=names, columns=names).to_numpy(dtype=float)
+
+    def _pred_mean(params, lev):
+        dd = sample.copy()
+        dd[var] = lev
+        xb = _linpred(res, dd, params)
+        pred = _prob_from_xb(fam, xb, res) if fam != "ols" else xb
+        return float(pd.Series(np.asarray(pred, dtype=float)).mean())
+
+    out = []
+    for lev in levels:
+        if lev == base_level:
+            continue
+
+        def _diff(params):
+            return _pred_mean(params, lev) - _pred_mean(params, base_level)
+
+        est = _diff(base)
+        grad = []
+        for nm in names:
+            p2 = base.copy()
+            h = 1e-6 * (1.0 + abs(float(base[nm])))
+            p2[nm] = float(base[nm]) + h
+            grad.append((_diff(p2) - est) / h)
+        g = np.array(grad)
+        se = float(np.sqrt(max(g @ V @ g, 0.0)))
+        out.append((lev, est, se))
+    return out
+
+
 def _print_margins_dydx(res, var, sample):
+    finfo = _margins_factor_levels(res, var)
+    if finfo is not None:
+        levels, base_level = finfo
+        crit = float(_stats.norm.ppf(0.975))
+        for lev, est, se in _margins_dydx_factor(res, var, sample, levels, base_level):
+            z = est / se if se else np.nan
+            pv = float(2 * _stats.norm.sf(abs(z))) if z == z else np.nan
+            print(
+                f"{_fmt_level(lev)}.{var} {_fmt_num(est)} {_fmt_num(se)} {_fmt_num(z)} "
+                f"{_fmt_num(pv)} {_fmt_num(est - crit * se)} {_fmt_num(est + crit * se)}"
+            )
+        return
     est, se = _margins_ame(res, var, sample)
     z = est / se if se else np.nan
     pv = float(2 * _stats.norm.sf(abs(z))) if z == z else np.nan
