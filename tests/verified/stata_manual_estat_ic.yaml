@@ -1,0 +1,45 @@
+# Stata 18 [R] estat ic manual, Examples 1-2 (sysdsn1.dta): mlogit with and
+# without site dummies, full sample and age < 30, including estat ic, all.
+# Published values are printed to 6-7 significant digits in the manual.
+name: stata_manual_estat_ic
+source: "Stata 18 [R] estat ic manual, Examples 1-2: https://www.stata.com/manuals18/restatic.pdf (dataset https://www.stata-press.com/data/r18/sysdsn1.dta)"
+data:
+  url: "https://www.stata-press.com/data/r18/sysdsn1.dta"
+  filename: sysdsn1.dta
+stata: |
+  use "sysdsn1.dta", clear
+  quietly mlogit insure age male nonwhite
+  estat ic
+  quietly mlogit insure age male nonwhite i.site
+  estat ic
+  quietly mlogit insure age male nonwhite if age < 30
+  estat ic, all
+  quietly mlogit insure age male nonwhite i.site if age < 30
+  estat ic, all
+status: active
+expected:
+  - {label: "ex1 N", value: 615}
+  - {label: "ex1 ll(null)", value: -555.8545}
+  - {label: "ex1 ll(model)", value: -545.5833}
+  - {label: "ex1 df", value: 8}
+  - {label: "ex1 AIC", value: 1107.167}
+  - {label: "ex1 BIC", value: 1142.54}
+  - {label: "ex1b ll(null)", value: -555.8545}
+  - {label: "ex1b ll(model)", value: -534.3616}
+  - {label: "ex1b df", value: 12}
+  - {label: "ex1b AIC", value: 1092.723}
+  - {label: "ex1b BIC", value: 1145.783}
+  - {label: "ex2 N", value: 87}
+  - {label: "ex2 ll(null)", value: -76.93025}
+  - {label: "ex2 ll(model)", value: -70.36684}
+  - {label: "ex2 df", value: 8}
+  - {label: "ex2 AIC", value: 156.7337}
+  - {label: "ex2 BIC", value: 176.4609}
+  - {label: "ex2 AICc", value: 158.5798}
+  - {label: "ex2 CAIC", value: 184.4609}
+  - {label: "ex2b ll(model)", value: -66.03298}
+  - {label: "ex2b df", value: 12}
+  - {label: "ex2b AIC", value: 156.066}
+  - {label: "ex2b BIC", value: 185.6569}
+  - {label: "ex2b AICc", value: 160.2822}
+  - {label: "ex2b CAIC", value: 197.6569}

@@ -4769,6 +4769,51 @@ class Translator:
             return [f"_est_add_scalar({name!r}, ({self._expr(expr_text)}))"]
         return [f"_est_add_scalar({name!r}, ({self._expr(expr_text)}), {target!r})"]
 
+    def cmd_estat(self, text, toks, stmt):
+        body, options = self._body_and_options(text, toks)
+        words = body.strip().split(None, 1)
+        if not words:
+            raise Unsupported("estat requires a subcommand")
+        sub = words[0].lower()
+        rest = words[1].strip() if len(words) > 1 else ""
+        if sub == "vif":
+            if rest:
+                raise Unsupported("estat vif takes no arguments")
+            self._check_options(options, set())
+            return ["_estat_vif(_last)"]
+        if sub == "ic":
+            if rest:
+                raise Unsupported("estat ic takes no arguments")
+            self._check_options(options, {"aiccorrected", "aicconsistent", "all", "n", "df"})
+            if sum(k in options for k in ("aiccorrected", "aicconsistent", "all")) > 1:
+                raise Unsupported("estat ic: only one of aiccorrected, aicconsistent, or all is allowed")
+            n_opt = None
+            if "n" in options:
+                try:
+                    n_opt = float(str(options["n"]).strip())
+                except Exception:
+                    raise Unsupported("estat ic n() needs a number")
+                if not n_opt > 0:
+                    raise Unsupported("estat ic n() must be positive")
+            df_opt = None
+            if "df" in options:
+                try:
+                    df_opt = float(str(options["df"]).strip())
+                except Exception:
+                    raise Unsupported("estat ic df() needs a number")
+                if not df_opt > 0:
+                    raise Unsupported("estat ic df() must be positive")
+            if "all" in options:
+                mode = "all"
+            elif "aiccorrected" in options:
+                mode = "aiccorrected"
+            elif "aicconsistent" in options:
+                mode = "aicconsistent"
+            else:
+                mode = None
+            return [f"_estat_ic(_last, n={n_opt!r}, df={df_opt!r}, mode={mode!r})"]
+        raise Unsupported(f"estat {sub} is not supported")
+
     # -- do / run inclusion ---------------------------------------------------------
 
     def _do_include(self, text, toks, stmt):
