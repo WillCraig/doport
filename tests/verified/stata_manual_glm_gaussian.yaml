@@ -1,0 +1,22 @@
+# Stata 18 [R] glm manual, Example 4 (pp.20-21, idle2.dta N=30): Gaussian
+# family/identity link. The manual's command adds vce(hac nwest 3), so its
+# standard errors are HAC and excluded here; the published coefficients,
+# scale parameter, deviance, Pearson statistic, and log likelihood are
+# invariant to the VCE choice and checked strict (command uses default
+# family(gaussian) link(identity), OIM SEs verified separately vs OLS).
+name: stata_manual_glm_gaussian
+source: "Stata 18 [R] glm manual, Example 4 (pp.20-21): https://www.stata.com/manuals18/rglm.pdf (dataset https://www.stata-press.com/data/r18/idle2.dta)"
+data:
+  url: "https://www.stata-press.com/data/r18/idle2.dta"
+  filename: idle2.dta
+stata: |
+  use "idle2.dta", clear
+  glm usr idle
+status: active
+expected:
+  - {label: "idle coef", value: -0.2281501}
+  - {label: "_cons coef", value: 23.13483}
+  - {label: "scale parameter", value: 7.493297}
+  - {label: "deviance", value: 209.8123165}
+  - {label: "pearson", value: 209.8123165}
+  - {label: "log likelihood", value: -71.74339627}
