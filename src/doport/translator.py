@@ -72,6 +72,26 @@ ALIASES = {
     "eret": "ereturn",
 }
 
+_PUTEXCEL_NFORMATS = {
+    "number": "0",
+    "number_d2": "0.00",
+    "number_sep": "#,##0",
+    "number_sep_d2": "#,##0.00",
+    "number_sep_negbra": "#,##0_);(#,##0)",
+    "number_sep_negbrared": "#,##0_);[Red](#,##0)",
+    "number_d2_sep_negbra": "#,##0.00_);(#,##0.00)",
+    "number_d2_sep_negbrared": "#,##0.00_);[Red](#,##0.00)",
+    "percent": "0%",
+    "percent_d2": "0.00%",
+    "scientific_d2": "0.00E+00",
+    "fraction_onedig": "# ?/?",
+    "fraction_twodig": "# ??/??",
+    "date": "m/d/yyyy",
+    "text": "@",
+}
+
+_PUTEXCEL_RESULTSET_RE = re.compile(r"^(e|r)(scalar|macro|matrix)(n(ame(s)?)?)?s?$|^(e|r)names$")
+
 PREFIXES = ("bysort", "by", "quietly", "noisily", "capture", "capt", "cap", "surely", "qui", "svy")
 BY_COMMANDS = {
     "generate",
@@ -1615,6 +1635,263 @@ class Translator:
         path_py = self._path_py(filepart)
         expr = "df" + (f"[{varlist!r}]" if varlist else "")
         return [f"{expr}.to_csv(_stata_path({path_py}), sep={delim!r}, index=False)"]
+
+    # -- putexcel -------------------------------------------------------------
+
+    @staticmethod
+    def _putexcel_col_num(letters: str) -> int:
+        n = 0
+        for ch in letters.upper():
+            n = n * 26 + (ord(ch) - 64)
+        return n
+
+    def _putexcel_validate_cell(self, cell: str) -> str:
+        m = re.fullmatch(r"([A-Za-z]{1,3})([0-9]+)", cell)
+        if not m:
+            raise Unsupported(f"putexcel cell {cell!r} is not supported (use A1 notation)")
+        col = self._putexcel_col_num(m.group(1))
+        row = int(m.group(2))
+        if col < 1 or col > 16384 or row < 1 or row > 1048576:
+            raise Unsupported(f"putexcel cell {cell!r} is outside Excel .xlsx bounds")
+        return cell.upper()
+
+    def _putexcel_cellref(self, toks, i):
+        t = toks[i]
+        if t.depth != 0 or t.type != "NAME" or not re.fullmatch(r"[A-Za-z]{1,3}[0-9]+", t.value):
+            return None
+        cell1 = self._putexcel_validate_cell(t.value)
+        ref = cell1
+        end_idx = i
+        if (
+            i + 2 < len(toks)
+            and toks[i + 1].depth == 0
+            and toks[i + 1].value == ":"
+            and toks[i + 2].depth == 0
+            and toks[i + 2].type == "NAME"
+            and re.fullmatch(r"[A-Za-z]{1,3}[0-9]+", toks[i + 2].value)
+        ):
+            cell2 = self._putexcel_validate_cell(toks[i + 2].value)
+            m1 = re.fullmatch(r"([A-Za-z]{1,3})([0-9]+)", cell1)
+            m2 = re.fullmatch(r"([A-Za-z]{1,3})([0-9]+)", cell2)
+            c1, r1 = self._putexcel_col_num(m1.group(1)), int(m1.group(2))
+            c2, r2 = self._putexcel_col_num(m2.group(1)), int(m2.group(2))
+            if c1 > c2 or r1 > r2:
+                raise Unsupported(f"putexcel invalid cell range {cell1}:{cell2}")
+            ref = f"{cell1}:{cell2}"
+            end_idx = i + 2
+        return ref, end_idx
+
+    def _putexcel_value_py(self, expr_text: str) -> str:
+        toks = lex_statement(expr_text)
+        if not toks:
+            raise Unsupported("putexcel: missing expression")
+        first = toks[0]
+        if first.type == "NAME":
+            low = first.value.lower()
+            special = {
+                "matrix", "mat", "matr", "matri",
+                "image", "picture", "pic", "pict", "pictu", "pictur",
+                "formula", "form", "formu", "formul",
+            }
+            if low in special and len(toks) > 1 and toks[1].value == "(":
+                raise Unsupported(f"putexcel {low}() output is not supported")
+            if low == "etable":
+                raise Unsupported("putexcel etable output is not supported")
+            if low in ("e*", "r*") or _PUTEXCEL_RESULTSET_RE.match(low):
+                raise Unsupported("putexcel returned-results export is not supported")
+            if low in ("e", "r") and len(toks) > 1 and toks[1].value == "*" and toks[1].start == first.end:
+                raise Unsupported("putexcel returned-results export is not supported")
+        return self._expr(expr_text)
+
+    def _putexcel_parse_specs(self, body: str):
+        toks = lex_statement(body)
+        for t in toks:
+            if t.depth == 0 and t.type == "NAME" and t.value.lower() == "using":
+                raise Unsupported("putexcel using syntax is not supported (use putexcel set)")
+        headers = []
+        i = 0
+        while i < len(toks):
+            t = toks[i]
+            if t.depth == 0 and t.type == "NAME" and re.fullmatch(r"[A-Za-z]{1,3}[0-9]+", t.value):
+                parsed = self._putexcel_cellref(toks, i)
+                if parsed:
+                    ref, end_idx = parsed
+                    nxt = end_idx + 1
+                    if nxt < len(toks) and toks[nxt].depth == 0 and toks[nxt].type == "EQUAL":
+                        headers.append((t.start, ref, toks[nxt].end))
+                        i = nxt + 1
+                        continue
+            i += 1
+        if headers:
+            if body[: headers[0][0]].strip():
+                raise Unsupported("putexcel: unexpected text before first cell")
+            specs = []
+            for k, (_start, ref, expr_start) in enumerate(headers):
+                expr_end = headers[k + 1][0] if k + 1 < len(headers) else len(body)
+                expr_text = body[expr_start:expr_end].strip()
+                if not expr_text:
+                    raise Unsupported(f"putexcel {ref}: missing expression")
+                specs.append((ref, self._putexcel_value_py(expr_text)))
+            return specs, None
+        if toks:
+            parsed = self._putexcel_cellref(toks, 0)
+            if parsed and parsed[1] == len(toks) - 1:
+                return [], parsed[0]
+        raise Unsupported("putexcel expects `set filename` or `A1 = expression`")
+
+    def _putexcel_nformat(self, arg) -> str:
+        if arg is True:
+            raise Unsupported("putexcel nformat() needs an argument")
+        raw = str(arg).strip()
+        if not raw:
+            raise Unsupported("putexcel nformat() needs an argument")
+        if "__S" in raw:
+            raise Unsupported("putexcel dynamic nformat() macro is not supported")
+        toks = lex_statement(raw)
+        if len(toks) == 1 and toks[0].type == "STRING":
+            content = self._decode_stata_string(toks[0].value)
+            if "__S" in content:
+                raise Unsupported("putexcel dynamic nformat() macro is not supported")
+            return content
+        if " " in raw or any(t.type == "STRING" for t in toks):
+            raise Unsupported(f"putexcel nformat({raw}) is not supported")
+        key = raw.lower()
+        if key in _PUTEXCEL_NFORMATS:
+            return _PUTEXCEL_NFORMATS[key]
+        if re.search(r"[0#?%.,;@]", raw) and re.fullmatch(r"[\w#?%.,;@\-\[\]$()\\]+", raw):
+            return raw
+        raise Unsupported(f"putexcel nformat({raw}) is not supported")
+
+    def _putexcel_fmt(self, options: dict) -> dict:
+        allowed = {
+            "nformat", "bold", "nobold", "italic", "noitalic", "underline", "nounderline",
+            "strikeout", "nostrikeout", "txtwrap", "notxtwrap", "left", "hcenter", "right",
+            "top", "vcenter", "bottom", "merge",
+        }
+        self._check_options(options, allowed)
+        flags = {
+            "bold", "nobold", "italic", "noitalic", "underline", "nounderline",
+            "strikeout", "nostrikeout", "txtwrap", "notxtwrap",
+            "left", "hcenter", "right", "top", "vcenter", "bottom", "merge",
+        }
+        for name, val in options.items():
+            if name in flags and val is not True:
+                raise Unsupported(f"putexcel option {name} takes no argument")
+        for a, b in (
+            ("bold", "nobold"), ("italic", "noitalic"), ("underline", "nounderline"),
+            ("strikeout", "nostrikeout"), ("txtwrap", "notxtwrap"),
+        ):
+            if a in options and b in options:
+                raise Unsupported(f"putexcel options {a} and {b} conflict")
+        if sum(k in options for k in ("left", "hcenter", "right")) > 1:
+            raise Unsupported("putexcel horizontal alignment options conflict")
+        if sum(k in options for k in ("top", "vcenter", "bottom")) > 1:
+            raise Unsupported("putexcel vertical alignment options conflict")
+        fmt: dict = {}
+        if "nformat" in options:
+            fmt["nformat"] = self._putexcel_nformat(options["nformat"])
+        if "bold" in options:
+            fmt["bold"] = True
+        if "nobold" in options:
+            fmt["bold"] = False
+        if "italic" in options:
+            fmt["italic"] = True
+        if "noitalic" in options:
+            fmt["italic"] = False
+        if "underline" in options:
+            fmt["underline"] = "single"
+        if "nounderline" in options:
+            fmt["underline"] = None
+        if "strikeout" in options:
+            fmt["strike"] = True
+        if "nostrikeout" in options:
+            fmt["strike"] = False
+        if "txtwrap" in options:
+            fmt["wrap_text"] = True
+        if "notxtwrap" in options:
+            fmt["wrap_text"] = False
+        for opt, val in (("left", "left"), ("hcenter", "center"), ("right", "right")):
+            if opt in options:
+                fmt["horizontal"] = val
+        for opt, val in (("top", "top"), ("vcenter", "center"), ("bottom", "bottom")):
+            if opt in options:
+                fmt["vertical"] = val
+        if "merge" in options:
+            fmt["merge"] = True
+        return fmt
+
+    def _putexcel_set(self, body: str, options: dict):
+        self._check_options(options, {"sheet", "modify", "replace"})
+        if "modify" in options and "replace" in options:
+            raise Unsupported("putexcel set: modify and replace are mutually exclusive")
+        btoks = lex_statement(body)
+        if not btoks or btoks[0].value.lower() != "set":
+            raise Unsupported("putexcel set expects a filename")
+        filepart = body[btoks[0].end:].strip()
+        if not filepart:
+            raise Unsupported("putexcel set needs a filename")
+        static_path = self._static_path_str(filepart)
+        if static_path and static_path.lower().endswith(".xls"):
+            raise Unsupported("putexcel .xls files are not supported (use .xlsx)")
+        path_py = self._path_py(filepart)
+        sheet_py = None
+        sheet_replace = False
+        if "sheet" in options:
+            arg = options["sheet"]
+            if arg is True:
+                raise Unsupported("putexcel sheet() needs a sheet name")
+            arg_s = str(arg)
+            if "__S" in arg_s:
+                raise Unsupported("putexcel dynamic sheet() macro is not supported")
+            parts = [p for p in self._comma_segments(arg_s) if p]
+            if not parts:
+                raise Unsupported("putexcel sheet() needs a sheet name")
+            name_raw = parts[0]
+            name_toks = lex_statement(name_raw)
+            if len(name_toks) == 1 and name_toks[0].type == "STRING":
+                sheet_py = self._string_py(name_toks[0].value)
+            elif len(name_toks) == 1 and name_toks[0].type == "NAME" and "__S" not in name_raw:
+                sheet_py = repr(name_raw)
+            else:
+                raise Unsupported("putexcel sheet() requires a literal sheet name")
+            for extra in parts[1:]:
+                if extra.lower() == "replace":
+                    sheet_replace = True
+                else:
+                    raise Unsupported(f"putexcel sheet() argument {extra!r} is not supported")
+        return [
+            f"_putexcel_set({path_py}, sheet={sheet_py}, modify={'modify' in options!r}, "
+            f"replace={'replace' in options!r}, sheet_replace={sheet_replace!r})"
+        ]
+
+    def cmd_putexcel(self, text, toks, stmt):
+        body, options = self._body_and_options(text, toks)
+        if not body.strip():
+            raise Unsupported("putexcel requires a subcommand or cell specification")
+        btoks = lex_statement(body)
+        first = btoks[0].value.lower()
+        if first == "set":
+            return self._putexcel_set(body, options)
+        if first in ("using", "save", "describe", "clear", "close"):
+            raise Unsupported(f"putexcel {first} is not supported")
+        fmt = self._putexcel_fmt(options)
+        assignments, fmt_only = self._putexcel_parse_specs(body)
+        if fmt_only is not None:
+            if not fmt:
+                raise Unsupported("putexcel format-only command needs a format option")
+            if fmt.get("merge") and ":" not in fmt_only:
+                raise Unsupported("putexcel merge requires a cell range")
+            return [f"_putexcel_format({fmt_only!r}, fmt={fmt!r})"]
+        if not assignments:
+            raise Unsupported("putexcel expects `A1 = expression` or a format-only cell range")
+        if fmt.get("merge"):
+            for ref, _ in assignments:
+                if ":" not in ref:
+                    raise Unsupported("putexcel merge requires a cell range for every output cell")
+        specs_src = ", ".join(f"({ref!r}, ({py}))" for ref, py in assignments)
+        if fmt:
+            return [f"_putexcel_write([{specs_src}], fmt={fmt!r})"]
+        return [f"_putexcel_write([{specs_src}])"]
 
     def cmd_cd(self, text, toks, stmt):
         body, options = self._body_and_options(text, toks)
