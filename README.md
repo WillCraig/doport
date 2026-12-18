@@ -126,7 +126,7 @@ Unchecked items are the visible roadmap.
 - [x] `count`, `describe` (bare form only), `display`
 - [x] `esttab` / `estout` / `outreg2` — TeX, CSV, and display tables; `keep()`/`drop()` (with wildcards), `b(%fmt)`, `se`, star thresholds, `scalars()`, `mtitles()`, `dec()`, `noconstant`, `append` — `cells()` supported only for `estpost tabstat` results (below), Excel/Word styles, `booktabs` styling options beyond display-ignored cosmetics not supported
 - [ ] `putexcel`, `putdocx`, `putpdf`
-- [x] `estpost tabstat` (partial: `c(stat)`, `stat(mean sd count min max sum median)`, weights; `by()`/`fast` not supported) and `estadd local`/`scalar` (usable via `esttab scalars()`)
+- [x] `estpost tabstat` (partial: `c(stat)`/`columns(statistics)` required — Stata's default `columns(variables)` not supported — `statistics(mean sd count min max sum median)` (default `mean`), weights; `by()`/`fast` not supported) and `estadd local`/`scalar` (single stored-estimate target via `: estname`, usable via `esttab scalars()`)
 - [ ] Graphs (`twoway`, `histogram`, `graph`, `coefplot`, `marginsplot`, `grstyle`)
 
 ### Programming and macros

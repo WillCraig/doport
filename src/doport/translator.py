@@ -4688,13 +4688,22 @@ class Translator:
 
     def cmd_estpost(self, text, toks, stmt):
         body, options = self._body_and_options(text, toks)
-        self._check_options(options, {"stat", "stats", "c", "by", "fast", "nose", "level"})
+        self._check_options(
+            options,
+            {"stat", "stats", "statistics", "c", "columns", "by", "fast", "nose"},
+        )
         if "by" in options or "fast" in options or "nose" in options:
             raise Unsupported("estpost tabstat by()/fast/nose are not supported")
-        cval = str(options.get("c", "stat")).strip().lower()
-        if cval not in ("stat", "col"):
+        ckey = next((k for k in ("c", "columns") if k in options), None)
+        if ckey is None:
+            raise Unsupported("estpost tabstat requires c(stat) (Stata's default c(variables) is not supported)")
+        cval = str(options[ckey]).strip().lower()
+        if cval not in ("stat", "statistics"):
             raise Unsupported("estpost tabstat c() other than c(stat) is not supported")
-        stats_raw = options.get("stat", options.get("stats", "mean sd count min max"))
+        stats_raw = next(
+            (options[k] for k in ("statistics", "stats", "stat") if k in options),
+            "mean",
+        )
         stats = [s.strip() for s in re.split(r"[\s,]+", str(stats_raw).strip()) if s.strip()]
         allowed_stats = {"mean", "sd", "count", "min", "max", "sum", "median"}
         bad = [s for s in stats if s not in allowed_stats]
@@ -4735,6 +4744,7 @@ class Translator:
             raise Unsupported("estadd needs a plain name")
         name = btoks[1].value
         rest = body[btoks[1].end :].strip()
+        target = None
         if kind == "local":
             rtoks = lex_statement(rest)
             if len(rtoks) == 3 and rtoks[0].type == "STRING" and rtoks[1].value == ":" and rtoks[2].type == "NAME":
@@ -4742,11 +4752,22 @@ class Translator:
             if len(rtoks) == 1 and rtoks[0].type == "STRING":
                 return [f"_est_add_local({name!r}, {self._string_py(rest)})"]
             raise Unsupported("estadd local needs a single quoted string")
-        # scalar: NAME = expr  (or NAME expr)
+        # scalar: NAME = expr  (or NAME expr), optionally ": estname"
+        rtoks = lex_statement(rest)
+        colon = next((t for t in rtoks if t.depth == 0 and t.value == ":"), None)
+        if colon is not None:
+            tpart = rest[colon.end :].strip()
+            ttoks = lex_statement(tpart)
+            if len(ttoks) != 1 or ttoks[0].type != "NAME":
+                raise Unsupported("estadd scalar target must be a single stored estimate name")
+            target = ttoks[0].value
+            rest = rest[: colon.start].strip()
         expr_text = rest[1:].strip() if rest.startswith("=") else rest
         if not expr_text:
             raise Unsupported("estadd scalar needs an expression")
-        return [f"_est_add_scalar({name!r}, ({self._expr(expr_text)}))"]
+        if target is None:
+            return [f"_est_add_scalar({name!r}, ({self._expr(expr_text)}))"]
+        return [f"_est_add_scalar({name!r}, ({self._expr(expr_text)}), {target!r})"]
 
     # -- do / run inclusion ---------------------------------------------------------
 

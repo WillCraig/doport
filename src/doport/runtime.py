@@ -1669,7 +1669,7 @@ def _e_from(res):
     return out
 
 
-def _estpost_tabstat(vars_, weights=None, wtype=None, stats=("mean", "sd", "count", "min", "max"), labels=None):
+def _estpost_tabstat(vars_, weights=None, wtype=None, stats=("mean",), labels=None):
     d = _df()
     wvals = None
     if weights is not None:
@@ -1755,6 +1755,11 @@ def _esttab_cells(models, names, path, options):
     collabels = options.get("collabels") or []
     use_labels = bool(options.get("label"))
     style = options.get("style") or ""
+    fmt_b = options.get("b_fmt", "%.4g")
+    scalars = list(options.get("scalars") or [])
+    scalar_keys = {str(sc) if isinstance(sc, str) else str(sc[1]) for sc in scalars}
+    if not options.get("noobs") and "N" not in scalar_keys:
+        scalars = [("N", "N")] + scalars  # esttab's default N row, alongside scalars()
     headers = [str(c[0]) for c in cells]
     if collabels and len(collabels) == len(cells):
         headers = [str(c) for c in collabels]
@@ -1766,6 +1771,25 @@ def _esttab_cells(models, names, path, options):
         if res.get("family") != "tabstat":
             raise RuntimeError("esttab cells() is only supported for estpost tabstat results")
     res = sel[0] if sel else {"vars": [], "stats": {}, "labels": {}}
+
+    def _scalar_val(key):
+        if key in res and res.get(key) is not None:
+            return res.get(key)
+        for sub in ("locals", "scalars"):
+            d = res.get(sub) or {}
+            if key in d:
+                return d[key]
+        return _e_from(res).get(key)
+
+    def _scalar_str(v):
+        if isinstance(v, str):
+            return v
+        if v is None:
+            return ""
+        if isinstance(v, float) and float(v).is_integer():
+            return str(int(v))
+        return _fmt_coef(v, fmt_b)
+
     rows = []
     for v in res.get("vars", []):
         label = (res.get("labels") or {}).get(v, v) if use_labels else v
@@ -1773,12 +1797,19 @@ def _esttab_cells(models, names, path, options):
         for st, fmt in cells:
             row.append(_fmt_coef(res["stats"][st][v], fmt))
         rows.append(row)
+    scalar_rows = []
+    for sc in scalars:
+        label, key = (str(sc), str(sc)) if isinstance(sc, str) else (str(sc[0]), str(sc[1]))
+        scalar_rows.append((label, _scalar_str(_scalar_val(key))))
     if path and (str(path).endswith(".tex") or style == "tex"):
         lines = [r"\begin{tabular}{l" + "c" * len(cells) + "}", r"\toprule"]
         lines.append(" & ".join([""] + headers) + r" \\")
         lines.append(r"\midrule")
         for row in rows:
             lines.append(" & ".join(row) + r" \\")
+        for label, val in scalar_rows:
+            tex_label = r"\(N\)" if label == "N" else label
+            lines.append(" & ".join([tex_label, val]) + r" \\")
         lines.append(r"\bottomrule")
         lines.append(r"\end{tabular}")
         mode = "a" if options.get("append") else "w"
@@ -1788,6 +1819,7 @@ def _esttab_cells(models, names, path, options):
     if path and (str(path).endswith(".csv") or style == "csv"):
         lines = [",".join(["variable"] + headers)]
         lines += [",".join(row) for row in rows]
+        lines += [",".join([label, val]) for label, val in scalar_rows]
         mode = "a" if options.get("append") else "w"
         with open(_stata_path(path), mode, encoding="utf-8") as fh:
             fh.write("\n".join(lines) + "\n")
@@ -1795,6 +1827,9 @@ def _esttab_cells(models, names, path, options):
     lines = [" ".join(["variable"] + headers)]
     for row in rows:
         lines.append(" ".join(row))
+        print(lines[-1])
+    for label, val in scalar_rows:
+        lines.append(" ".join([label, val]))
         print(lines[-1])
     return lines
 
