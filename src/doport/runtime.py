@@ -68,6 +68,7 @@ _time_var = None
 _reshape_state = None
 _putexcel_state = None
 _graph_state = None
+_margins_state = None
 
 
 def _df():
@@ -995,6 +996,134 @@ def _graph_histogram(var, mask=None, bins=None, width=None, start=None, scale="d
         "fig": fig, "kind": "histogram",
         "info": {"type": "histogram", "start": st, "width": w, "bins": k,
                  "counts": counts, "heights": heights, "left": left, "scale": scale},
+    }
+
+
+def _graph_coefplot(models):
+    if not models:
+        raise ValueError("coefplot: no estimates available")
+    clean = []
+    all_names = []
+    for label, res in models:
+        if not res or "params" not in res:
+            raise ValueError("coefplot: no estimates available")
+        params = res["params"]
+        names = list(params.index)
+        for nm in names:
+            if nm not in all_names:
+                all_names.append(nm)
+        clean.append((str(label or ""), res, names))
+    if not all_names:
+        raise ValueError("coefplot: no coefficients to plot")
+    fig = _graph_new_fig()
+    ax = fig.add_subplot(111)
+    mcount = len(clean)
+    spacing = 0.16
+    info_models = []
+    for mi, (_label, res, names) in enumerate(clean):
+        level = float(res.get("level", 95))
+        alpha = 1.0 - level / 100.0
+        is_ols = (res.get("family") == "ols" and not res.get("re")) or bool(res.get("small"))
+        if is_ols:
+            dfr = max(float(res.get("df_resid", 1) or 1), 1.0)
+            crit = float(_stats.t.ppf(1 - alpha / 2, dfr))
+        else:
+            crit = float(_stats.norm.ppf(1 - alpha / 2))
+        offset = (mi - (mcount - 1) / 2.0) * spacing if mcount > 1 else 0.0
+        ests = []
+        ses = []
+        ys = []
+        ns = []
+        bse = res.get("bse")
+        for nm in names:
+            est = float(res["params"][nm])
+            if bse is not None and nm in bse.index:
+                se = float(bse[nm])
+            else:
+                se = np.nan
+            ests.append(est)
+            ses.append(se)
+            ys.append(float(all_names.index(nm)) + offset)
+            ns.append(nm)
+        est_arr = np.array(ests, dtype=float)
+        se_arr = np.array(ses, dtype=float)
+        y_arr = np.array(ys, dtype=float)
+        err = crit * se_arr
+        err_safe = np.where(np.isfinite(err), err, np.nan)
+        lab = _label if _label else "_nolegend_"
+        ax.errorbar(est_arr, y_arr, xerr=err_safe, fmt="o", linestyle="none", label=lab)
+        info_models.append({
+            "label": _label,
+            "names": ns,
+            "x": est_arr,
+            "y": y_arr,
+            "est": est_arr,
+            "se": se_arr,
+            "lo": est_arr - err,
+            "hi": est_arr + err,
+        })
+    ax.axvline(0.0)
+    ax.set_yticks(np.arange(len(all_names), dtype=float))
+    ax.set_yticklabels(all_names)
+    ax.invert_yaxis()
+    if mcount > 1:
+        ax.legend()
+    global _graph_state
+    _graph_state = {
+        "fig": fig,
+        "kind": "coefplot",
+        "info": {"type": "coefplot", "names": list(all_names), "models": info_models},
+    }
+
+
+def _graph_marginsplot():
+    st = globals().get("_margins_state")
+    if not st or not st.get("series"):
+        raise RuntimeError("marginsplot: no margins results in memory")
+    fig = _graph_new_fig()
+    ax = fig.add_subplot(111)
+    crit = float(_stats.norm.ppf(0.975))
+    out_series = []
+    for ser in st["series"]:
+        est = np.asarray(ser["est"], dtype=float)
+        se = np.asarray(ser["se"], dtype=float)
+        n = len(est)
+        x = np.arange(n, dtype=float)
+        err = crit * se
+        err_safe = np.where(np.isfinite(err), err, np.nan)
+        lab = ser.get("label")
+        ax.errorbar(
+            x,
+            est,
+            yerr=err_safe,
+            fmt="o-" if n > 1 else "o",
+            label=lab if lab is not None else "_nolegend_",
+        )
+        out_series.append({
+            "label": lab,
+            "x": x,
+            "labels": list(ser["labels"]),
+            "est": est,
+            "se": se,
+            "lo": est - err,
+            "hi": est + err,
+        })
+    if st["series"]:
+        labels0 = list(st["series"][0]["labels"])
+        ax.set_xticks(np.arange(len(labels0), dtype=float))
+        ax.set_xticklabels(labels0)
+    if len(out_series) > 1:
+        ax.legend()
+    global _graph_state
+    _graph_state = {
+        "fig": fig,
+        "kind": "marginsplot",
+        "info": {
+            "type": "marginsplot",
+            "xvar": st.get("xvar"),
+            "over_var": st.get("over_var"),
+            "series": out_series,
+        },
     }
 
 
@@ -4289,41 +4418,74 @@ def _margins_dydx_factor(res, var, sample, levels, base_level):
     return out
 
 
-def _print_margins_dydx(res, var, sample):
+def _margins_state_from_rows(kind, var, rows, labels=None):
+    if labels is None:
+        labels = [_fmt_level(lev) for lev, _, _ in rows]
+    est = np.array([float(e) for _, e, _ in rows], dtype=float)
+    se = np.array([float(s) for _, _, s in rows], dtype=float)
+    return {
+        "kind": kind,
+        "xvar": var,
+        "over_var": None,
+        "series": [{"label": None, "labels": labels, "est": est, "se": se}],
+    }
+
+
+def _print_margins_dydx(res, var, sample, record=True):
+    global _margins_state
     finfo = _margins_factor_levels(res, var)
     if finfo is not None:
         levels, base_level = finfo
         crit = float(_stats.norm.ppf(0.975))
-        for lev, est, se in _margins_dydx_factor(res, var, sample, levels, base_level):
+        rows = list(_margins_dydx_factor(res, var, sample, levels, base_level))
+        for lev, est, se in rows:
             z = est / se if se else np.nan
             pv = float(2 * _stats.norm.sf(abs(z))) if z == z else np.nan
             print(
                 f"{_fmt_level(lev)}.{var} {_fmt_num(est)} {_fmt_num(se)} {_fmt_num(z)} "
                 f"{_fmt_num(pv)} {_fmt_num(est - crit * se)} {_fmt_num(est + crit * se)}"
             )
-        return
+        st = _margins_state_from_rows("dydx", var, rows)
+        if record:
+            _margins_state = st
+        return st
     est, se = _margins_ame(res, var, sample)
     z = est / se if se else np.nan
     pv = float(2 * _stats.norm.sf(abs(z))) if z == z else np.nan
     crit = float(_stats.norm.ppf(0.975))
     print(f"dydx({var}) {_fmt_num(est)} {_fmt_num(se)} {_fmt_num(z)} {_fmt_num(pv)} {_fmt_num(est - crit * se)} {_fmt_num(est + crit * se)}")
-    return est, se
+    st = _margins_state_from_rows("dydx", var, [(var, est, se)], labels=[f"dydx({var})"])
+    if record:
+        _margins_state = st
+    return st
 
 
-def _print_margins_at(res, var, values, sample):
-    for lev, est, se in _margins_cat(res, var, sample, values=values):
+def _print_margins_at(res, var, values, sample, record=True):
+    global _margins_state
+    rows = list(_margins_cat(res, var, sample, values=values))
+    for lev, est, se in rows:
         z = est / se if se else np.nan
         pv = float(2 * _stats.norm.sf(abs(z))) if z == z else np.nan
         crit = float(_stats.norm.ppf(0.975))
         print(f"{var}={_fmt_level(lev)} {_fmt_num(est)} {_fmt_num(se)} {_fmt_num(z)} {_fmt_num(pv)} {_fmt_num(est - crit * se)} {_fmt_num(est + crit * se)}")
+    st = _margins_state_from_rows("at", var, rows)
+    if record:
+        _margins_state = st
+    return st
 
 
-def _print_margins_cat(res, var, sample):
-    for lev, est, se in _margins_cat(res, var, sample):
+def _print_margins_cat(res, var, sample, record=True):
+    global _margins_state
+    rows = list(_margins_cat(res, var, sample))
+    for lev, est, se in rows:
         z = est / se if se else np.nan
         pv = float(2 * _stats.norm.sf(abs(z))) if z == z else np.nan
         crit = float(_stats.norm.ppf(0.975))
         print(f"{_fmt_level(lev)}.{var} {_fmt_num(est)} {_fmt_num(se)} {_fmt_num(z)} {_fmt_num(pv)} {_fmt_num(est - crit * se)} {_fmt_num(est + crit * se)}")
+    st = _margins_state_from_rows("cat", var, rows)
+    if record:
+        _margins_state = st
+    return st
 
 
 def _margins_cells(res, var_levels, sample, fixed=None):
@@ -4410,30 +4572,51 @@ def _cells_label(combo):
     return "#".join(f"{_fmt_level(v)}.{k}" for k, v in combo.items()) or "mean"
 
 
-def _print_margins_cells(res, var_levels, sample, fixed=None):
-    for combo, est, se in _margins_cells(res, var_levels, sample, fixed):
+def _print_margins_cells(res, var_levels, sample, fixed=None, record=True):
+    global _margins_state
+    rows = list(_margins_cells(res, var_levels, sample, fixed))
+    for combo, est, se in rows:
         z = est / se if se else np.nan
         pv = float(2 * _stats.norm.sf(abs(z))) if z == z else np.nan
         crit = float(_stats.norm.ppf(0.975))
         print(f"{_cells_label(combo)} {_fmt_num(est)} {_fmt_num(se)} {_fmt_num(z)} {_fmt_num(pv)} {_fmt_num(est - crit * se)} {_fmt_num(est + crit * se)}")
+    st = _margins_state_from_rows("cells", None, rows, labels=[_cells_label(combo) for combo, _, _ in rows])
+    if record:
+        _margins_state = st
+    return st
 
 
 def _print_margins_over(res, sample, over_var, kind, var=None, var_levels=None, fixed=None):
+    global _margins_state
     if over_var not in sample.columns:
         raise ValueError(f"margins over(): {over_var} is not in the estimation sample")
+    series = []
     for olev in _sorted_levels(sample[over_var]):
         sub = sample[sample[over_var] == olev]
         print(f"Over: {over_var}={_fmt_level(olev)}")
         if kind == "cat":
-            _print_margins_cat(res, var, sub)
+            st = _print_margins_cat(res, var, sub, record=False)
         elif kind in ("ame", "dydx"):
-            _print_margins_dydx(res, var, sub)
+            st = _print_margins_dydx(res, var, sub, record=False)
         elif kind == "auto":
-            _print_margins_auto(res, var, sub, mode="auto")
+            st = _print_margins_auto(res, var, sub, mode="auto", record=False)
         elif kind == "cells":
-            _print_margins_cells(res, var_levels, sub, fixed)
+            st = _print_margins_cells(res, var_levels, sub, fixed, record=False)
         else:
-            _print_margins_cells(res, [], sub, fixed)
+            st = _print_margins_cells(res, [], sub, fixed, record=False)
+        base = st["series"][0]
+        series.append({
+            "label": f"{over_var}={_fmt_level(olev)}",
+            "labels": list(base["labels"]),
+            "est": base["est"],
+            "se": base["se"],
+        })
+    _margins_state = {
+        "kind": kind,
+        "xvar": var if kind in ("cat", "ame", "dydx", "auto") else None,
+        "over_var": over_var,
+        "series": series,
+    }
 
 
 def _wald_test(res, constraints):
@@ -4800,14 +4983,14 @@ def _margins_sample(res, mask=None):
     return sub.loc[ok].copy()
 
 
-def _print_margins_auto(res, var, sample, mode="auto"):
+def _print_margins_auto(res, var, sample, mode="auto", record=True):
     if mode == "dydx":
-        return _print_margins_dydx(res, var, sample)
+        return _print_margins_dydx(res, var, sample, record=record)
     if mode == "cat":
-        return _print_margins_cat(res, var, sample)
+        return _print_margins_cat(res, var, sample, record=record)
     if var in res.get("levels", {}):
-        return _print_margins_cat(res, var, sample)
-    return _print_margins_dydx(res, var, sample)
+        return _print_margins_cat(res, var, sample, record=record)
+    return _print_margins_dydx(res, var, sample, record=record)
 
 
 def _wald_varlist(res, terms):
