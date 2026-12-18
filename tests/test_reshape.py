@@ -335,3 +335,73 @@ def test_reshape_long_vs_pandas_melt_gt(tmp_path):
     gt = gt[["id", "year", "grp", "y", "x"]].sort_values(["id", "year"]).reset_index(drop=True)
     got = ns["df"].sort_values(["id", "year"]).reset_index(drop=True)
     pd.testing.assert_frame_equal(got, gt, check_dtype=False)
+
+
+def test_reshape_wide_pre_existing_j_vs_pandas_pivot_gt(tmp_path):
+    rng = np.random.default_rng(11)
+    n = 30
+    ids = np.repeat(np.arange(n), 4)
+    grp = np.repeat(rng.integers(0, 2, n), 4)
+    t = np.tile([1970, 1980, 1990, 2000], n)
+    lng = pd.DataFrame(
+        {
+            "id": ids,
+            "grp": grp,
+            "t": t,
+            "z": ids % 2,
+            "y": rng.normal(size=n * 4),
+            "x": rng.integers(0, 5, n * 4),
+        }
+    )
+    # drop some (i, j) cells so the pivot has missing entries
+    lng = lng.drop(index=rng.choice(len(lng), 8, replace=False)).reset_index(drop=True)
+    ns, _, res = exec_do(
+        tmp_path,
+        'use "in.dta", clear\nreshape wide y x, i(id grp) j(t)\n',
+        dataframes={"in.dta": lng},
+    )
+    assert res.unverified_count == 0
+    # independent GT: pandas pivot of the existing j variable, one frame per stub
+    frames = []
+    for stub in ("y", "x"):
+        p = lng.pivot(index=["id", "grp"], columns="t", values=stub)
+        p.columns = [f"{stub}{v}" for v in p.columns]
+        frames.append(p)
+    gt = pd.concat(frames, axis=1).reset_index()
+    gt = gt.merge(lng[["id", "grp", "z"]].drop_duplicates(), on=["id", "grp"])
+    levels = sorted(lng["t"].unique())
+    cols = ["id", "grp", "z"] + [f"y{v}" for v in levels] + [f"x{v}" for v in levels]
+    gt = gt[cols].sort_values(["id", "grp"]).reset_index(drop=True)
+    got = ns["df"].sort_values(["id", "grp"]).reset_index(drop=True)
+    pd.testing.assert_frame_equal(got, gt, check_dtype=False)
+
+
+def test_reshape_long_grouped_i_vs_pandas_melt_gt(tmp_path):
+    rng = np.random.default_rng(12)
+    n = 25
+    years = list(range(1970, 1975))
+    wide = {
+        "id": np.arange(n),
+        "grp": rng.integers(0, 2, n),
+        "z": rng.normal(size=n),
+    }
+    for t in years:
+        wide[f"y{t}"] = rng.normal(size=n)
+        wide[f"x{t}"] = rng.normal(size=n)
+    wide = pd.DataFrame(wide)
+    ns, _, res = exec_do(
+        tmp_path,
+        'use "in.dta", clear\nreshape long y x, i(id grp) j(year)\n',
+        dataframes={"in.dta": wide},
+    )
+    assert res.unverified_count == 0
+    frames = []
+    for stub in ("y", "x"):
+        cols = [f"{stub}{t}" for t in years]
+        m = wide.melt(id_vars=["id", "grp", "z"], value_vars=cols, var_name="__c", value_name=stub)
+        m["year"] = m["__c"].str[1:].astype(int)
+        frames.append(m.drop(columns="__c"))
+    gt = frames[0].merge(frames[1], on=["id", "grp", "z", "year"])
+    gt = gt[["id", "grp", "year", "z", "y", "x"]].sort_values(["id", "grp", "year"]).reset_index(drop=True)
+    got = ns["df"].sort_values(["id", "grp", "year"]).reset_index(drop=True)
+    pd.testing.assert_frame_equal(got, gt, check_dtype=False)
