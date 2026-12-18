@@ -1757,6 +1757,27 @@ class Translator:
             return self._graph_export_impl(rest, options)
         raise Unsupported(f"graph {sub} is not supported")
 
+    def cmd_coefplot(self, text, toks, stmt):
+        body, options = self._body_and_options(text, toks)
+        self._graph_check_options(options, set())
+        names = self._var_tokens(body) if body.strip() else []
+        if names:
+            entries = []
+            for nm in names:
+                self._require_plain_var(nm)
+                if nm not in self.stored_estimates:
+                    raise Unsupported(f"coefplot: estimates {nm!r} are not stored")
+                entries.append(f"({nm!r}, _estimates[{nm!r}])")
+            return [f"_graph_coefplot([{', '.join(entries)}])"]
+        return ["_graph_coefplot([('', _last)])"]
+
+    def cmd_marginsplot(self, text, toks, stmt):
+        body, options = self._body_and_options(text, toks)
+        if body.strip():
+            raise Unsupported("marginsplot arguments are not supported")
+        self._graph_check_options(options, set())
+        return ["_graph_marginsplot()"]
+
     def cmd_histogram(self, text, toks, stmt):
         body, options = self._body_and_options(text, toks)
         qual = self._split_qualifiers(body)

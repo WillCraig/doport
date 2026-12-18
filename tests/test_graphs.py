@@ -285,6 +285,10 @@ def test_graph_export_files_and_replace(tmp_path):
         "graph bar (mean) y, over(x)\n",
         'graph export "fig.gif", replace\n',
         'graph save "fig.gph", replace\n',
+        "coefplot, drop(_cons)\n",
+        "coefplot missing_est\n",
+        "marginsplot, noci\n",
+        "marginsplot i.b\n",
     ],
 )
 def test_graph_unsupported_forms_unverified(tmp_path, src):
@@ -292,3 +296,215 @@ def test_graph_unsupported_forms_unverified(tmp_path, src):
 
     res = translate_text('use "d.dta", clear\n' + src)
     assert res.unverified_count >= 1
+
+
+def _ols_ground_truth(y, X):
+    """Independent OLS fit (numpy lstsq) -> (names, params, bse, df_resid)."""
+    Xa = np.column_stack([np.ones(len(y)), X])
+    n, k = Xa.shape
+    beta, *_ = np.linalg.lstsq(Xa, y, rcond=None)
+    resid = y - Xa @ beta
+    sigma2 = float(resid @ resid) / (n - k)
+    cov = sigma2 * np.linalg.inv(Xa.T @ Xa)
+    return beta, np.sqrt(np.diag(cov)), n - k
+
+
+def test_coefplot_last_and_stored_estimates_data_and_export(tmp_path):
+    from scipy import stats as st
+
+    df = pd.DataFrame({
+        "x": [1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+        "z": [0.0, 1.0, 0.0, 1.0, 0.0, 1.0],
+        "y": [2.1, 4.0, 5.8, 8.2, 9.9, 12.1],
+    })
+    ns, _, res = exec_do(
+        tmp_path,
+        'use "d.dta", clear\n'
+        'reg y x\n'
+        'estimates store m1\n'
+        'reg y x z\n'
+        'estimates store m2\n'
+        'coefplot m1 m2, title("ignored display option")\n'
+        'graph export "coef.png", replace\n',
+        dataframes={"d.dta": df},
+    )
+    assert res.unverified_count == 0
+    assert (tmp_path / "coef.png").read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+
+    y = df["y"].to_numpy(dtype=float)
+    b1, se1, df1 = _ols_ground_truth(y, df[["x"]].to_numpy(dtype=float))
+    b2, se2, df2 = _ols_ground_truth(y, df[["x", "z"]].to_numpy(dtype=float))
+    names1 = ["x", "_cons"]
+    names2 = ["x", "z", "_cons"]
+    all_names = []
+    for nm in names1 + names2:
+        if nm not in all_names:
+            all_names.append(nm)
+
+    ax = ns["_graph_state"]["fig"].axes[0]
+    spacing = 0.16
+    crit1 = float(st.t.ppf(0.975, df1))
+    crit2 = float(st.t.ppf(0.975, df2))
+    # Ground-truth beta order is [intercept, x(, z)]; map to Stata param names.
+    gt1 = {"_cons": (b1[0], se1[0]), "x": (b1[1], se1[1])}
+    gt2 = {"_cons": (b2[0], se2[0]), "x": (b2[1], se2[1]), "z": (b2[2], se2[2])}
+    beta1 = np.array([gt1[nm][0] for nm in names1])
+    bse1 = np.array([gt1[nm][1] for nm in names1])
+    beta2 = np.array([gt2[nm][0] for nm in names2])
+    bse2 = np.array([gt2[nm][1] for nm in names2])
+    expected = [
+        (names1, beta1, bse1, crit1, -spacing / 2),
+        (names2, beta2, bse2, crit2, spacing / 2),
+    ]
+    assert len(ax.lines) >= 3  # two model marker lines + axvline(0)
+    for mi, (names, beta, bse, crit, offset) in enumerate(expected):
+        line = ax.lines[mi]
+        np.testing.assert_allclose(line.get_xdata(), beta)
+        exp_y = [all_names.index(nm) + offset for nm in names]
+        np.testing.assert_allclose(line.get_ydata(), exp_y)
+        segs = ax.collections[mi].get_segments()
+        assert len(segs) == len(names)
+        for si, nm in enumerate(names):
+            lo, hi = beta[si] - crit * bse[si], beta[si] + crit * bse[si]
+            np.testing.assert_allclose(segs[si][0], [lo, exp_y[si]])
+            np.testing.assert_allclose(segs[si][1], [hi, exp_y[si]])
+    assert [t.get_text() for t in ax.get_yticklabels()] == all_names
+
+    # Bare coefplot plots the last (restored/estimated) model's coefficients.
+    ns_last, _, res_last = _run_dir(
+        tmp_path,
+        "last",
+        'use "d.dta", clear\n'
+        'reg y x\n'
+        'coefplot\n',
+        dataframes={"d.dta": df},
+    )
+    assert res_last.unverified_count == 0
+    ax_last = ns_last["_graph_state"]["fig"].axes[0]
+    np.testing.assert_allclose(ax_last.lines[0].get_xdata(), beta1)
+    np.testing.assert_allclose(ax_last.lines[0].get_ydata(), [0.0, 1.0])
+
+
+def test_marginsplot_categorical_margins_data(tmp_path):
+    from scipy.special import expit
+    import statsmodels.api as sm
+
+    rng = np.random.default_rng(11)
+    n = 120
+    b = rng.integers(1, 4, n).astype(float)
+    x = rng.normal(size=n)
+    eta = -0.8 + (b == 2) * 0.7 - (b == 3) * 0.5 + 0.6 * x
+    y = rng.binomial(1, expit(eta))
+    df = pd.DataFrame({"y": y.astype(float), "b": b, "x": x})
+
+    ns, out, res = exec_do(
+        tmp_path,
+        'use "d.dta", clear\n'
+        'logit y i.b x\n'
+        'margins i.b\n'
+        'marginsplot\n'
+        'graph export "margins.png", replace\n',
+        dataframes={"d.dta": df},
+    )
+    assert res.unverified_count == 0
+    assert (tmp_path / "margins.png").read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+
+    X = np.column_stack([
+        np.ones(n),
+        (df["b"].to_numpy() == 2).astype(float),
+        (df["b"].to_numpy() == 3).astype(float),
+        df["x"].to_numpy(dtype=float),
+    ])
+    fit = sm.Logit(df["y"].to_numpy(dtype=float), X).fit(disp=0)
+    beta = fit.params
+    V = fit.cov_params()
+    ests, ses = [], []
+    for lev in (1, 2, 3):
+        Xl = X.copy()
+        Xl[:, 1] = 1.0 if lev == 2 else 0.0
+        Xl[:, 2] = 1.0 if lev == 3 else 0.0
+        p = expit(Xl @ beta)
+        est = float(p.mean())
+        g = (p * (1 - p))[:, None] * Xl
+        grad = g.mean(axis=0)
+        se = float(np.sqrt(grad @ V @ grad))
+        ests.append(est)
+        ses.append(se)
+
+    ax = ns["_graph_state"]["fig"].axes[0]
+    line = ax.lines[0]
+    np.testing.assert_allclose(line.get_ydata(), ests, rtol=1e-5)
+    np.testing.assert_allclose(line.get_xdata(), [0.0, 1.0, 2.0])
+    assert [t.get_text() for t in ax.get_xticklabels()] == ["1", "2", "3"]
+    segs = ax.collections[0].get_segments()
+    assert len(segs) == 3
+    crit = 1.959963984540054
+    for i, (est, se) in enumerate(zip(ests, ses)):
+        np.testing.assert_allclose(segs[i][0], [float(i), est - crit * se], rtol=1e-5)
+        np.testing.assert_allclose(segs[i][1], [float(i), est + crit * se], rtol=1e-5)
+
+
+def test_marginsplot_over_series_and_dydx_single_point(tmp_path):
+    from scipy.special import expit
+    import statsmodels.api as sm
+
+    rng = np.random.default_rng(23)
+    n = 160
+    b = rng.integers(1, 4, n).astype(float)
+    g = rng.integers(0, 2, n).astype(float)
+    x = rng.normal(size=n)
+    eta = -0.5 + (b == 2) * 0.6 - (b == 3) * 0.4 + 0.5 * g + 0.4 * x
+    y = rng.binomial(1, expit(eta))
+    df = pd.DataFrame({"y": y.astype(float), "b": b, "g": g, "x": x})
+
+    ns, _, res = exec_do(
+        tmp_path,
+        'use "d.dta", clear\n'
+        'logit y i.b g x\n'
+        'margins i.b, over(g)\n'
+        'marginsplot\n',
+        dataframes={"d.dta": df},
+    )
+    assert res.unverified_count == 0
+    X = np.column_stack([
+        np.ones(n),
+        (df["b"].to_numpy() == 2).astype(float),
+        (df["b"].to_numpy() == 3).astype(float),
+        df["g"].to_numpy(dtype=float),
+        df["x"].to_numpy(dtype=float),
+    ])
+    fit = sm.Logit(df["y"].to_numpy(dtype=float), X).fit(disp=0)
+    beta = fit.params
+    ax = ns["_graph_state"]["fig"].axes[0]
+    assert len(ax.lines) == 2
+    for gi, gval in enumerate((0.0, 1.0)):
+        mask = df["g"].to_numpy() == gval
+        exp = []
+        for lev in (1, 2, 3):
+            Xl = X[mask].copy()
+            Xl[:, 1] = 1.0 if lev == 2 else 0.0
+            Xl[:, 2] = 1.0 if lev == 3 else 0.0
+            exp.append(float(expit(Xl @ beta).mean()))
+        np.testing.assert_allclose(ax.lines[gi].get_ydata(), exp, rtol=1e-5)
+    np.testing.assert_allclose(ax.lines[0].get_xdata(), [0.0, 1.0, 2.0])
+
+    ns_d, _, res_d = _run_dir(
+        tmp_path,
+        "dydx",
+        'use "d.dta", clear\n'
+        'reg y x g\n'
+        'margins, dydx(x)\n'
+        'marginsplot\n',
+        dataframes={"d.dta": df},
+    )
+    assert res_d.unverified_count == 0
+    beta, bse, dfr = _ols_ground_truth(
+        df["y"].to_numpy(dtype=float), df[["x", "g"]].to_numpy(dtype=float)
+    )
+    ax_d = ns_d["_graph_state"]["fig"].axes[0]
+    np.testing.assert_allclose(ax_d.lines[0].get_ydata(), [beta[1]], rtol=1e-5)
+    np.testing.assert_allclose(ax_d.lines[0].get_xdata(), [0.0])
+    crit = 1.959963984540054
+    seg = ax_d.collections[0].get_segments()[0]
+    np.testing.assert_allclose(seg[0][1], beta[1] - crit * bse[1], rtol=1e-5)
+    np.testing.assert_allclose(seg[1][1], beta[1] + crit * bse[1], rtol=1e-5)
