@@ -311,3 +311,161 @@ def test_margins_vce_unconditional_gate(tmp_path):
     src = 'use "in.dta", clear\nreg y x z\nmargins, vce(unconditional) subpop(z)\n'
     ns, out, res = exec_do(tmp_path, src, dataframes={"in.dta": df})
     assert res.unverified_count >= 1
+
+
+def _factor_diff_gt(fit, df_sub, var, lev, base):
+    """Brute-force average discrete change from base for a factor variable."""
+    params = fit.params.astype(float)
+
+    def diff(prm):
+        return _pred_mean(prm, df_sub, {var: lev}) - _pred_mean(prm, df_sub, {var: base})
+
+    est = diff(params)
+    grad = []
+    for nm in params.index:
+        p2 = params.copy()
+        h = 1e-6 * (1.0 + abs(float(params[nm])))
+        p2[nm] = float(params[nm]) + h
+        grad.append((diff(p2) - est) / h)
+    g = np.array(grad)
+    se = float(np.sqrt(max(g @ fit.cov_params().to_numpy() @ g, 0.0)))
+    return est, se
+
+
+def test_margins_dydx_factor_interactions(tmp_path):
+    df = _df()
+    ns, out, res = exec_do(
+        tmp_path,
+        'use "in.dta", clear\n' + MODEL
+        + "margins, dydx(a)\nmargins, dydx(b)\nmargins, dydx(x a)\nmargins, dydx(*)\n",
+        dataframes={"in.dta": df},
+    )
+    assert res.unverified_count == 0
+    fit = _fit(df)
+    crit = float(st.norm.ppf(0.975))
+    for lev, base in ((1, 0),):
+        est, se = _factor_diff_gt(fit, df, "a", lev, base)
+        for v in (est, se, est - crit * se, est + crit * se):
+            assert _has_num(out, v)
+    for lev in (2, 3):
+        est, se = _factor_diff_gt(fit, df, "b", lev, 1)
+        for v in (est, se, est - crit * se, est + crit * se):
+            assert _has_num(out, v)
+    assert "1.a " in out and "2.b " in out and "3.b " in out
+    assert "dydx(x)" in out
+
+
+def test_margins_dydx_factor_over(tmp_path):
+    df = _df()
+    ns, out, res = exec_do(
+        tmp_path,
+        'use "in.dta", clear\n' + MODEL + "margins, dydx(a) over(b)\n",
+        dataframes={"in.dta": df},
+    )
+    assert res.unverified_count == 0
+    assert "Over: b=" in out
+    fit = _fit(df)
+    crit = float(st.norm.ppf(0.975))
+    for bv in (1, 2, 3):
+        est, se = _factor_diff_gt(fit, df[df["b"] == bv], "a", 1, 0)
+        for v in (est, se, est - crit * se, est + crit * se):
+            assert _has_num(out, v)
+
+
+def test_margins_dydx_interaction_term_unsupported(tmp_path):
+    df = _df()
+    ns, out, res = exec_do(
+        tmp_path,
+        'use "in.dta", clear\n' + MODEL + "margins, dydx(a#b)\n",
+        dataframes={"in.dta": df},
+    )
+    assert res.unverified_count == 1
+
+
+def test_margins_njabrm_race_gender_union_interaction(tmp_path):
+    rng = np.random.default_rng(11)
+    n = 400
+    race_gender = rng.integers(0, 3, n)
+    union = rng.integers(0, 2, n)
+    x = rng.normal(size=n)
+    eta = (
+        -0.5
+        + 0.6 * (race_gender == 1)
+        - 0.3 * (race_gender == 2)
+        + 0.4 * union
+        + 0.5 * (race_gender == 1) * union
+        - 0.2 * (race_gender == 2) * union
+        + 0.3 * x
+    )
+    y = rng.binomial(1, 1 / (1 + np.exp(-eta)))
+    df = pd.DataFrame(
+        {"y": y, "race_gender": race_gender, "union": union, "x": x}
+    )
+    ns, out, res = exec_do(
+        tmp_path,
+        'use "in.dta", clear\n'
+        "logit y i.race_gender##i.union x\n"
+        "margins race_gender#i.union\n",
+        dataframes={"in.dta": df},
+    )
+    assert res.unverified_count == 0
+
+    def design(d):
+        rg1 = (d["race_gender"] == 1).astype(float)
+        rg2 = (d["race_gender"] == 2).astype(float)
+        u1 = (d["union"] == 1).astype(float)
+        return pd.DataFrame(
+            {
+                "const": 1.0,
+                "rg1": rg1,
+                "rg2": rg2,
+                "u1": u1,
+                "rg1u1": rg1 * u1,
+                "rg2u1": rg2 * u1,
+                "x": d["x"].astype(float),
+            }
+        )
+
+    fit = sm.Logit(df["y"], design(df)).fit(disp=0)
+    params = fit.params.astype(float)
+    crit = float(st.norm.ppf(0.975))
+
+    def pred_mean(prm, settings):
+        d = df.copy()
+        for k, v in settings.items():
+            d[k] = v
+        X = design(d)
+        p = 1 / (1 + np.exp(-(X.to_numpy() @ np.asarray(prm, dtype=float))))
+        return float(p.mean())
+
+    for rg in (0, 1, 2):
+        for u in (0, 1):
+            settings = {"race_gender": rg, "union": u}
+            est = pred_mean(params, settings)
+            grad = []
+            for nm in params.index:
+                p2 = params.copy()
+                h = 1e-6 * (1.0 + abs(float(params[nm])))
+                p2[nm] = float(params[nm]) + h
+                grad.append((pred_mean(p2, settings) - est) / h)
+            g = np.array(grad)
+            se = float(np.sqrt(max(g @ fit.cov_params().to_numpy() @ g, 0.0)))
+            for v in (est, se, est - crit * se, est + crit * se):
+                assert _has_num(out, v), (settings, v)
+
+
+def test_margins_after_fe_unsupported(tmp_path):
+    df = _lin_df()
+    df["id"] = np.repeat(np.arange(30), 10)
+    cases = [
+        "areg y x z, absorb(id)\nmargins, dydx(x)\n",
+        "reghdfe y x z, absorb(id)\nmargins\n",
+        "xtset id\nxtreg y x z, fe\nmargins, dydx(x)\n",
+    ]
+    for src in cases:
+        ns, out, res = exec_do(
+            tmp_path,
+            'use "in.dta", clear\n' + src,
+            dataframes={"in.dta": df},
+        )
+        assert res.unverified_count == 1, src

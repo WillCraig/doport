@@ -3997,11 +3997,27 @@ class Translator:
         if "dydx" in options:
             if tokens:
                 raise Unsupported("margins with both a variable and dydx() is not supported")
-            dv = self._var_tokens(str(options["dydx"]))
-            if len(dv) != 1:
-                raise Unsupported("margins dydx() with multiple variables is not supported")
-            self._require_plain_var(dv[0])
-            blocks = [{"kind": "dydx", "var": dv[0], "fixed": None}]
+            dydx_text = str(options["dydx"]).strip()
+            if "#" in dydx_text:
+                raise Unsupported("margins dydx() interactions are not supported")
+            if dydx_text.lower() in ("*", "all"):
+                dv = _spec_var_names()
+            else:
+                dv = self._var_tokens(dydx_text)
+            if not dv:
+                raise Unsupported("margins dydx() needs at least one variable")
+            blocks = []
+            for tok in dv:
+                p = tok.strip()
+                if "#" in p:
+                    raise Unsupported("margins dydx() interactions are not supported")
+                if p.startswith("c."):
+                    raise Unsupported("margins dydx() with c. prefix is not supported")
+                mm = re.fullmatch(r"(?:i\.|ib\d+\.)?([A-Za-z_][A-Za-z0-9_]*)", p)
+                if not mm:
+                    raise Unsupported(f"margins dydx() term {tok!r} is not supported")
+                var = self._require_plain_var(mm.group(1))
+                blocks.append({"kind": "dydx", "var": var, "fixed": None})
         else:
             for tok in tokens:
                 blocks.extend(self._margins_token_blocks(tok))
