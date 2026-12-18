@@ -42,6 +42,16 @@ try:
 except Exception:
     _openpyxl = None
 
+try:
+    import matplotlib as _matplotlib
+    _matplotlib.use("Agg")
+    from matplotlib.figure import Figure as _MplFigure
+    from matplotlib.backends.backend_agg import FigureCanvasAgg as _MplCanvasAgg
+except Exception:
+    _matplotlib = None
+    _MplFigure = None
+    _MplCanvasAgg = None
+
 df = pd.DataFrame()
 _estimates = {}
 _last = None
@@ -57,6 +67,7 @@ _panel_var = None
 _time_var = None
 _reshape_state = None
 _putexcel_state = None
+_graph_state = None
 
 
 def _df():
@@ -838,6 +849,170 @@ def _putexcel_write(specs, fmt=None):
             if fmt.get("merge"):
                 ws.merge_cells(start_row=r1, start_column=c1, end_row=r2, end_column=c2)
     _putexcel_flush()
+
+
+def _graph_require():
+    if _matplotlib is None or _MplFigure is None or _MplCanvasAgg is None:
+        raise ImportError("graph commands need matplotlib; install doport[graphs]")
+
+
+def _graph_new_fig():
+    _graph_require()
+    fig = _MplFigure(figsize=(6.4, 4.8))
+    _MplCanvasAgg(fig)
+    return fig
+
+
+def _graph_select(vars_, mask):
+    d = _df()
+    if mask is not None:
+        m = np.asarray(mask, dtype=bool)
+        if m.shape[0] != len(d):
+            raise ValueError("graph: mask length does not match the data")
+        d = d.loc[m]
+    out = []
+    for v in vars_:
+        if v not in d.columns:
+            raise KeyError(f"graph: variable {v!r} not found")
+        s = d[v]
+        if not pd.api.types.is_numeric_dtype(s):
+            raise TypeError(f"graph: variable {v!r} is not numeric")
+        out.append(pd.to_numeric(s, errors="coerce").to_numpy(dtype=float))
+    return out
+
+
+def _graph_twoway(kind, yvar, xvar, mask=None, sort=False, cmissing=True,
+                  base=None, barwidth=None, baroffset=None, horizontal=False):
+    x, y = _graph_select([xvar, yvar], mask)
+    fig = _graph_new_fig()
+    ax = fig.add_subplot(111)
+    if kind == "scatter":
+        ok = ~(np.isnan(x) | np.isnan(y))
+        xp, yp = x[ok], y[ok]
+        ax.scatter(xp, yp)
+        info = {"type": kind, "x": xp, "y": yp}
+    elif kind in ("line", "connected"):
+        if cmissing:
+            ok = ~(np.isnan(x) | np.isnan(y))
+            xp, yp = x[ok], y[ok]
+        else:
+            xp, yp = x.copy(), y.copy()
+        if sort:
+            order = np.argsort(xp, kind="mergesort")
+            xp, yp = xp[order], yp[order]
+        if kind == "line":
+            ax.plot(xp, yp, linestyle="-")
+        else:
+            ax.plot(xp, yp, linestyle="-", marker="o")
+        info = {"type": kind, "x": xp, "y": yp, "cmissing": bool(cmissing), "sort": bool(sort)}
+    elif kind == "bar":
+        ok = ~(np.isnan(x) | np.isnan(y))
+        xp, yp = x[ok], y[ok]
+        if len(xp) == 0:
+            raise ValueError("graph bar: no nonmissing observations")
+        bw = 1.0 if barwidth is None else float(barwidth)
+        if not np.isfinite(bw) or bw <= 0:
+            raise ValueError("graph bar: barwidth() must be positive")
+        bo = 0.0 if baroffset is None else float(baroffset)
+        if base is None:
+            if yp.min() <= 0.0 <= yp.max():
+                bv = 0.0
+            else:
+                bv = float(yp[np.argmin(np.abs(yp))])
+        else:
+            bv = float(base)
+            if not np.isfinite(bv):
+                raise ValueError("graph bar: base() must be finite")
+        pos = xp + bo * bw
+        if horizontal:
+            ax.barh(pos, yp - bv, height=bw, left=bv, align="center")
+        else:
+            ax.bar(pos, yp - bv, width=bw, bottom=bv, align="center")
+        info = {"type": kind, "x": xp, "y": yp, "base": bv, "barwidth": bw,
+                "baroffset": bo, "horizontal": bool(horizontal)}
+    else:
+        raise ValueError(f"unsupported twoway plot type {kind!r}")
+    global _graph_state
+    _graph_state = {"fig": fig, "kind": kind, "info": info}
+
+
+def _graph_histogram(var, mask=None, bins=None, width=None, start=None, scale="density"):
+    (vals,) = _graph_select([var], mask)
+    vals = vals[~np.isnan(vals)]
+    n = len(vals)
+    if n == 0:
+        raise ValueError("histogram: no nonmissing observations")
+    if bins is not None and width is not None:
+        raise ValueError("histogram: bins() and width() are alternatives")
+    vmin = float(vals.min())
+    vmax = float(vals.max())
+    st = vmin if start is None else float(start)
+    if not np.isfinite(st):
+        raise ValueError("histogram: start() must be finite")
+    if st > vmin:
+        raise ValueError("histogram: start() must be less than or equal to the minimum")
+    if vmax <= st:
+        raise ValueError("histogram: data range must be positive (use start() below the minimum)")
+    if bins is not None:
+        bk = float(bins)
+        if not np.isfinite(bk) or bk < 1 or bk != int(bk):
+            raise ValueError("histogram: bins() must be a positive integer")
+        k = int(bk)
+        w = (vmax - st) / k
+    elif width is not None:
+        w = float(width)
+        if not np.isfinite(w) or w <= 0:
+            raise ValueError("histogram: width() must be positive")
+        k = int(np.ceil((vmax - st) / w - 1e-12))
+        if k < 1:
+            k = 1
+    else:
+        if n < 2:
+            raise ValueError("histogram: default bin rule needs at least 2 observations; specify bins()")
+        k = int(min(np.sqrt(n), 10.0 * np.log10(n)))
+        if k < 1:
+            k = 1
+        w = (vmax - st) / k
+    idx = np.floor((vals - st) / w).astype(int) + 1
+    idx = np.clip(idx, 1, k)
+    counts = np.bincount(idx - 1, minlength=k).astype(float)
+    if scale == "density":
+        heights = counts / (n * w)
+    elif scale == "fraction":
+        heights = counts / n
+    elif scale == "percent":
+        heights = 100.0 * counts / n
+    elif scale == "frequency":
+        heights = counts
+    else:
+        raise ValueError(f"histogram: unknown scale {scale!r}")
+    left = st + np.arange(k, dtype=float) * w
+    fig = _graph_new_fig()
+    ax = fig.add_subplot(111)
+    ax.bar(left, heights, width=w, align="edge")
+    global _graph_state
+    _graph_state = {
+        "fig": fig, "kind": "histogram",
+        "info": {"type": "histogram", "start": st, "width": w, "bins": k,
+                 "counts": counts, "heights": heights, "left": left, "scale": scale},
+    }
+
+
+def _graph_export(fn, replace=False):
+    st = _graph_state
+    if not st or st.get("fig") is None:
+        raise RuntimeError("graph export: no graph in memory")
+    path = _stata_path(fn)
+    if not path:
+        raise ValueError("graph export: missing filename")
+    if os.path.exists(path) and not replace:
+        raise FileExistsError(f"graph export: {path} already exists (use replace)")
+    ext = os.path.splitext(path)[1][1:].lower()
+    if ext == "jpeg":
+        ext = "jpg"
+    if ext not in ("png", "pdf", "svg"):
+        raise ValueError("graph export: only .png, .pdf, and .svg files are supported")
+    st["fig"].savefig(path, format=ext)
 
 
 def _destring_series(s, ignore="", force=False):
