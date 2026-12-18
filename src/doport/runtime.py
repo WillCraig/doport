@@ -48,6 +48,27 @@ except Exception:
     _docx = None
 
 try:
+    from reportlab.lib import colors as _pdf_colors
+    from reportlab.lib.pagesizes import letter as _pdf_letter
+    from reportlab.lib.styles import ParagraphStyle as _PdfStyle
+    from reportlab.platypus import (
+        Paragraph as _PdfParagraph,
+        SimpleDocTemplate as _PdfDocTemplate,
+        Spacer as _PdfSpacer,
+        Table as _PdfTable,
+        TableStyle as _PdfTableStyle,
+    )
+except Exception:
+    _pdf_colors = None
+    _pdf_letter = None
+    _PdfStyle = None
+    _PdfParagraph = None
+    _PdfDocTemplate = None
+    _PdfSpacer = None
+    _PdfTable = None
+    _PdfTableStyle = None
+
+try:
     import matplotlib as _matplotlib
     _matplotlib.use("Agg")
     from matplotlib.figure import Figure as _MplFigure
@@ -73,6 +94,7 @@ _time_var = None
 _reshape_state = None
 _putexcel_state = None
 _putdocx_state = None
+_putpdf_state = None
 _graph_state = None
 _margins_state = None
 
@@ -691,7 +713,7 @@ def _putdocx_state_get():
     return st
 
 
-def _putdocx_str(v):
+def _put_scalar_str(v):
     if isinstance(v, pd.Series):
         v = v.iloc[0] if len(v) else np.nan
     elif isinstance(v, np.ndarray):
@@ -751,7 +773,7 @@ def _putdocx_text(value, fmt=None):
     p = st.get("paragraph")
     if p is None:
         raise RuntimeError("putdocx text: no current paragraph; use putdocx paragraph first")
-    run = p.add_run(_putdocx_str(value))
+    run = p.add_run(_put_scalar_str(value))
     _putdocx_apply_run(run, fmt)
     return run
 
@@ -795,7 +817,7 @@ def _putdocx_table_cell(name, row, col, value, fmt=None):
         old_run._element.getparent().remove(old_run._element)
     for extra_p in cell.paragraphs[1:]:
         extra_p._element.getparent().remove(extra_p._element)
-    run = p.add_run(_putdocx_str(value))
+    run = p.add_run(_put_scalar_str(value))
     _putdocx_apply_run(run, fmt)
     return cell
 
@@ -813,6 +835,151 @@ def _putdocx_save(filename, replace=False):
     if os.path.exists(fn) and not replace:
         raise FileExistsError(f"putdocx: file {fn} already exists; use replace")
     st["doc"].save(fn)
+
+
+def _putpdf_require():
+    if _PdfParagraph is None:
+        raise ImportError("putpdf needs reportlab; install doport[pdf]")
+
+
+def _putpdf_state_get():
+    st = globals().get("_putpdf_state")
+    if st is None:
+        raise RuntimeError("putpdf: no document in memory; use putpdf begin first")
+    return st
+
+
+def _putpdf_begin():
+    global _putpdf_state
+    _putpdf_require()
+    _putpdf_state = {"items": [], "paragraph": None, "tables": {}}
+
+
+def _putpdf_clear():
+    global _putpdf_state
+    _putpdf_state = None
+
+
+def _putpdf_paragraph():
+    st = _putpdf_state_get()
+    item = {"kind": "paragraph", "runs": []}
+    st["items"].append(item)
+    st["paragraph"] = item
+    return item
+
+
+def _putpdf_text(value, fmt=None):
+    st = _putpdf_state_get()
+    p = st.get("paragraph")
+    if p is None:
+        raise RuntimeError("putpdf text: no current paragraph; use putpdf paragraph first")
+    p["runs"].append({"text": _put_scalar_str(value), "fmt": dict(fmt or {})})
+    return p
+
+
+def _putpdf_table(name, nrows, ncols):
+    st = _putpdf_state_get()
+    for label, v in (("rows", nrows), ("cols", ncols)):
+        try:
+            f = float(v)
+        except Exception:
+            raise ValueError(f"putpdf table: {label} must be a positive integer")
+        if not np.isfinite(f) or f < 1 or f != int(f):
+            raise ValueError(f"putpdf table: {label} must be a positive integer")
+    nr, nc = int(nrows), int(ncols)
+    if name in st["tables"]:
+        raise ValueError(f"putpdf table: table {name!r} already exists")
+    item = {"kind": "table", "name": name, "nrows": nr, "ncols": nc, "cells": [[None] * nc for _ in range(nr)]}
+    st["items"].append(item)
+    st["tables"][name] = item
+    st["paragraph"] = None
+    return item
+
+
+def _putpdf_table_cell(name, row, col, value, fmt=None):
+    st = _putpdf_state_get()
+    if name not in st["tables"]:
+        raise ValueError(f"putpdf table: table {name!r} not found")
+    t = st["tables"][name]
+    for label, v in (("row", row), ("col", col)):
+        try:
+            f = float(v)
+        except Exception:
+            raise ValueError(f"putpdf table: {label} must be a positive integer")
+        if not np.isfinite(f) or f < 1 or f != int(f):
+            raise ValueError(f"putpdf table: {label} must be a positive integer")
+    r, c = int(row), int(col)
+    if r > t["nrows"] or c > t["ncols"]:
+        raise ValueError(f"putpdf table: cell ({r},{c}) is outside table {name!r}")
+    cell = {"text": _put_scalar_str(value), "fmt": dict(fmt or {})}
+    t["cells"][r - 1][c - 1] = cell
+    return cell
+
+
+def _putpdf_escape(s):
+    return str(s).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def _putpdf_markup(text, fmt=None):
+    fmt = fmt or {}
+    out = _putpdf_escape(text)
+    if fmt.get("underline"):
+        out = f"<u>{out}</u>"
+    if fmt.get("italic"):
+        out = f"<i>{out}</i>"
+    if fmt.get("bold"):
+        out = f"<b>{out}</b>"
+    return out
+
+
+def _putpdf_save(filename, replace=False):
+    st = _putpdf_state_get()
+    _putpdf_require()
+    fn = _stata_path(filename)
+    if not fn:
+        raise ValueError("putpdf save: missing filename")
+    ext = os.path.splitext(fn)[1]
+    if ext == "":
+        fn = fn + ".pdf"
+    elif ext.lower() != ".pdf":
+        raise ValueError("putpdf: only .pdf files are supported")
+    if os.path.exists(fn) and not replace:
+        raise FileExistsError(f"putpdf: file {fn} already exists; use replace")
+    style = _PdfStyle("putpdf", fontName="Helvetica", fontSize=11, leading=14)
+    story = []
+    for item in st["items"]:
+        if item["kind"] == "paragraph":
+            if any(r["text"] for r in item["runs"]):
+                markup = "".join(_putpdf_markup(r["text"], r["fmt"]) for r in item["runs"])
+                story.append(_PdfParagraph(markup, style))
+            else:
+                story.append(_PdfSpacer(1, 14))
+            continue
+        rows = []
+        for ri in range(item["nrows"]):
+            row = []
+            for ci in range(item["ncols"]):
+                cell = item["cells"][ri][ci]
+                if cell is None or cell["text"] == "":
+                    row.append(_PdfParagraph("", style))
+                else:
+                    row.append(_PdfParagraph(_putpdf_markup(cell["text"], cell["fmt"]), style))
+            rows.append(row)
+        tbl = _PdfTable(rows, hAlign="LEFT")
+        tbl.setStyle(
+            _PdfTableStyle(
+                [
+                    ("GRID", (0, 0), (-1, -1), 0.5, _pdf_colors.black),
+                    ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                    ("LEFTPADDING", (0, 0), (-1, -1), 4),
+                    ("RIGHTPADDING", (0, 0), (-1, -1), 4),
+                    ("TOPPADDING", (0, 0), (-1, -1), 4),
+                    ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+                ]
+            )
+        )
+        story.append(tbl)
+    _PdfDocTemplate(fn, pagesize=_pdf_letter).build(story)
 
 
 def _putexcel_bounds(ref):

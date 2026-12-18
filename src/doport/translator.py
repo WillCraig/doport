@@ -2075,18 +2075,18 @@ class Translator:
             return [f"_putexcel_write([{specs_src}], fmt={fmt!r})"]
         return [f"_putexcel_write([{specs_src}])"]
 
-    # -- putdocx --------------------------------------------------------------
+    # -- putdocx / putpdf ------------------------------------------------------
 
-    def _putdocx_run_fmt(self, options: dict) -> dict:
+    def _put_run_fmt(self, cmd: str, options: dict) -> dict:
         self._check_options(options, {"bold", "italic", "underline"})
         fmt = {}
         for name, val in options.items():
             if val is not True:
-                raise Unsupported(f"putdocx option {name} takes no argument")
+                raise Unsupported(f"{cmd} option {name} takes no argument")
             fmt[name] = True
         return fmt
 
-    def _putdocx_paren_content(self, text: str) -> str:
+    def _put_paren_content(self, cmd: str, text: str) -> str:
         s = text.strip()
         toks = lex_statement(s)
         if (
@@ -2098,90 +2098,96 @@ class Translator:
             or toks[0].start != 0
             or toks[-1].end != len(s)
         ):
-            raise Unsupported("putdocx expects a single parenthesized (...) content")
+            raise Unsupported(f"{cmd} expects a single parenthesized (...) content")
         for t in toks[1:-1]:
             if t.depth == 0 and t.type in ("LPAR", "RPAR"):
-                raise Unsupported("putdocx expects a single parenthesized (...) content")
+                raise Unsupported(f"{cmd} expects a single parenthesized (...) content")
         inner = s[toks[0].end : toks[-1].start].strip()
         if not inner:
-            raise Unsupported("putdocx: empty (...) content")
+            raise Unsupported(f"{cmd}: empty (...) content")
         return inner
 
-    def _putdocx_table_cmd(self, rest: str, options: dict) -> list[str]:
+    def _put_table_cmd(self, cmd: str, rprefix: str, rest: str, options: dict) -> list[str]:
         if not rest:
-            raise Unsupported("putdocx table needs a table specification")
+            raise Unsupported(f"{cmd} table needs a table specification")
         toks = lex_statement(rest)
         eq_idx = self._find_top(toks, "=", 0)
         if eq_idx is None:
-            raise Unsupported("putdocx table expects `name = (rows, cols)` or `name(i,j) = (contents)`")
+            raise Unsupported(f"{cmd} table expects `name = (rows, cols)` or `name(i,j) = (contents)`")
         lhs = rest[: toks[eq_idx].start].strip()
         rhs = rest[toks[eq_idx].end :].strip()
         mcell = re.fullmatch(r"([A-Za-z_][A-Za-z0-9_]*)\s*\(\s*(\d+)\s*,\s*(\d+)\s*\)", lhs)
         if mcell:
-            fmt = self._putdocx_run_fmt(options)
+            fmt = self._put_run_fmt(cmd, options)
             name = mcell.group(1)
             row, col = int(mcell.group(2)), int(mcell.group(3))
             if row < 1 or col < 1:
-                raise Unsupported("putdocx table cell indices start at 1")
-            inner = self._putdocx_paren_content(rhs)
+                raise Unsupported(f"{cmd} table cell indices start at 1")
+            inner = self._put_paren_content(cmd, rhs)
             expr = self._expr(inner)
-            return [f"_putdocx_table_cell({name!r}, {row}, {col}, ({expr}), fmt={fmt!r})"]
+            return [f"{rprefix}_table_cell({name!r}, {row}, {col}, ({expr}), fmt={fmt!r})"]
         if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", lhs):
-            raise Unsupported("putdocx table has an unsupported table name")
+            raise Unsupported(f"{cmd} table has an unsupported table name")
         if options:
-            raise Unsupported("putdocx table creation options are not supported")
-        inner = self._putdocx_paren_content(rhs)
+            raise Unsupported(f"{cmd} table creation options are not supported")
+        inner = self._put_paren_content(cmd, rhs)
         parts = self._comma_segments(inner)
         if len(parts) != 2:
-            raise Unsupported("putdocx table dimensions must be (rows, cols)")
+            raise Unsupported(f"{cmd} table dimensions must be (rows, cols)")
         dims = []
         for part in parts:
             if not re.fullmatch(r"\d+", part.strip()) or int(part) < 1:
-                raise Unsupported("putdocx table dimensions must be positive integer literals")
+                raise Unsupported(f"{cmd} table dimensions must be positive integer literals")
             dims.append(int(part))
-        return [f"_putdocx_table({lhs!r}, {dims[0]}, {dims[1]})"]
+        return [f"{rprefix}_table({lhs!r}, {dims[0]}, {dims[1]})"]
 
-    def cmd_putdocx(self, text, toks, stmt):
+    def _put_office_cmd(self, cmd: str, rprefix: str, ext: str, text, toks, stmt):
         body, options = self._body_and_options(text, toks)
         if not body.strip():
-            raise Unsupported("putdocx requires a subcommand")
+            raise Unsupported(f"{cmd} requires a subcommand")
         btoks = lex_statement(body)
         if btoks[0].type != "NAME":
-            raise Unsupported("putdocx requires a subcommand")
+            raise Unsupported(f"{cmd} requires a subcommand")
         sub = btoks[0].value.lower()
         rest = body[btoks[0].end :].strip()
         if sub == "clear":
             if rest or options:
-                raise Unsupported("putdocx clear takes no arguments")
-            return ["_putdocx_clear()"]
+                raise Unsupported(f"{cmd} clear takes no arguments")
+            return [f"{rprefix}_clear()"]
         if sub == "begin":
             if rest or options:
-                raise Unsupported("putdocx begin options are not supported")
-            return ["_putdocx_begin()"]
+                raise Unsupported(f"{cmd} begin options are not supported")
+            return [f"{rprefix}_begin()"]
         if sub == "paragraph":
             if rest or options:
-                raise Unsupported("putdocx paragraph options are not supported")
-            return ["_putdocx_paragraph()"]
+                raise Unsupported(f"{cmd} paragraph options are not supported")
+            return [f"{rprefix}_paragraph()"]
         if sub == "text":
-            fmt = self._putdocx_run_fmt(options)
-            inner = self._putdocx_paren_content(rest)
-            return [f"_putdocx_text(({self._expr(inner)}), fmt={fmt!r})"]
+            fmt = self._put_run_fmt(cmd, options)
+            inner = self._put_paren_content(cmd, rest)
+            return [f"{rprefix}_text(({self._expr(inner)}), fmt={fmt!r})"]
         if sub == "table":
-            return self._putdocx_table_cmd(rest, options)
+            return self._put_table_cmd(cmd, rprefix, rest, options)
         if sub == "save":
             self._check_options(options, {"replace"})
             if "replace" in options and options["replace"] is not True:
-                raise Unsupported("putdocx save replace takes no argument")
+                raise Unsupported(f"{cmd} save replace takes no argument")
             if not rest:
-                raise Unsupported("putdocx save needs a filename")
+                raise Unsupported(f"{cmd} save needs a filename")
             static = self._static_path_str(rest)
             if static is not None:
-                ext = Path(static).suffix.lower()
-                if ext not in ("", ".docx"):
-                    raise Unsupported(f"putdocx save {ext} is not supported (.docx only)")
+                sext = Path(static).suffix.lower()
+                if sext not in ("", ext):
+                    raise Unsupported(f"{cmd} save {sext} is not supported ({ext} only)")
             path_py = self._path_py(rest)
-            return [f"_putdocx_save({path_py}, replace={'replace' in options!r})"]
-        raise Unsupported(f"putdocx {sub} is not supported")
+            return [f"{rprefix}_save({path_py}, replace={'replace' in options!r})"]
+        raise Unsupported(f"{cmd} {sub} is not supported")
+
+    def cmd_putdocx(self, text, toks, stmt):
+        return self._put_office_cmd("putdocx", "_putdocx", ".docx", text, toks, stmt)
+
+    def cmd_putpdf(self, text, toks, stmt):
+        return self._put_office_cmd("putpdf", "_putpdf", ".pdf", text, toks, stmt)
 
     def cmd_cd(self, text, toks, stmt):
         body, options = self._body_and_options(text, toks)

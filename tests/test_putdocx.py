@@ -3,7 +3,8 @@
 The supported subset starts a document, adds paragraphs and formatted runs,
 creates tables and writes cell contents from scalar expressions with a small
 run-format subset (bold/italic/underline), and saves .docx with replace
-semantics. Other putdocx forms and all of putpdf remain UNVERIFIED.
+semantics. Other putdocx forms remain UNVERIFIED; see tests/test_putpdf.py
+for the putpdf subset.
 """
 
 import docx
@@ -170,9 +171,3 @@ def test_putdocx_unsupported_forms_are_unverified(line):
     res = translate_text(line + "\n")
     assert res.unverified_count == 1, line
     assert "# UNVERIFIED" in res.code
-
-
-def test_putpdf_remains_unsupported():
-    res = translate_text("putpdf begin\nputpdf paragraph\nputpdf clear\n")
-    assert res.unverified_count == 3
-    assert res.code.count("# UNVERIFIED (") == 3
