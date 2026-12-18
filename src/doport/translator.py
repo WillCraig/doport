@@ -44,6 +44,7 @@ class Unsupported(Exception):
 
 
 VAR_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+NUM_TOKEN_RE = re.compile(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?")
 FACTOR_COMP_RE = re.compile(
     r"^(?:(?P<kind>ib\d+|i\d*|bn\d*|b\d*|o|c)\.)?(?P<var>[A-Za-z_][A-Za-z0-9_]*)$"
 )
@@ -1428,7 +1429,10 @@ class Translator:
         if method is None:
             raise Unsupported(f"unsupported command '{cmd_raw}'")
         lines = method(text, toks, stmt)
-        if canonical in ("merge", "append", "collapse", "reshape", "drop", "keep", "rename", "clear"):
+        if canonical in (
+            "merge", "append", "collapse", "reshape", "contract", "fillin", "joinby",
+            "drop", "keep", "rename", "clear",
+        ):
             self._known_columns = None
             self._known_labels = {}
         return lines
@@ -2048,6 +2052,179 @@ class Translator:
             self._require_plain_var(target)
             lines.append(f"_gen_assign({target!r}, _stringify(df[{v!r}]))")
         return lines
+
+    def _parse_stata_number(self, text: str):
+        s = text.strip()
+        if not NUM_TOKEN_RE.fullmatch(s):
+            raise Unsupported(f"expected a number, got {text!r}")
+        fv = float(s)
+        return int(fv) if fv.is_integer() else fv
+
+    def _stata_numlist(self, text: str) -> list:
+        raw = text.strip()
+        if not raw:
+            raise Unsupported("empty numlist")
+        items = [it for it in re.split(r"[\s,]+", raw) if it]
+        vals = []
+        for item in items:
+            if "/" in item:
+                if item.count("/") != 1:
+                    raise Unsupported(f"numlist element {item!r} is not supported")
+                lo_s, hi_s = item.split("/", 1)
+                lo = float(self._parse_stata_number(lo_s))
+                hi = float(self._parse_stata_number(hi_s))
+                if hi < lo:
+                    raise Unsupported(f"numlist range {item!r} is descending")
+                start = lo
+                guard = 0
+                while start <= hi + 1e-9:
+                    sv = round(start, 10)
+                    vals.append(int(sv) if sv == int(sv) else sv)
+                    start += 1.0
+                    guard += 1
+                    if guard > 10000:
+                        raise Unsupported("numlist range is too large")
+            elif NUM_TOKEN_RE.fullmatch(item):
+                vals.append(self._parse_stata_number(item))
+            else:
+                raise Unsupported(f"numlist element {item!r} is not supported")
+        return vals
+
+    def _parse_var_segment(self, segment, cmd, allow_all=False):
+        items = self._var_tokens(segment)
+        if not items:
+            raise Unsupported(f"{cmd} needs a varlist")
+        if allow_all and "_all" in items:
+            if len(items) != 1:
+                raise Unsupported(f"{cmd}: _all cannot be combined with other variables")
+            return None
+        for v in items:
+            self._require_plain_var(v)
+        return items
+
+    def cmd_mvdecode(self, text, toks, stmt):
+        body, options = self._body_and_options(text, toks)
+        qual = self._split_qualifiers(body)
+        if qual["weight"] is not None:
+            raise Unsupported("mvdecode does not allow weights")
+        self._check_options(options, {"mv"})
+        if "mv" not in options or options["mv"] is True:
+            raise Unsupported("mvdecode needs mv()")
+        values = []
+        for part in str(options["mv"]).split("\\"):
+            part = part.strip()
+            if not part:
+                raise Unsupported("empty mvdecode rule")
+            if "=" in part:
+                lhs, rhs = part.split("=", 1)
+                mvc = rhs.strip()
+                if mvc == ".":
+                    pass
+                elif re.fullmatch(r"\.[a-z]", mvc):
+                    raise Unsupported("extended missing values .a-.z are not supported")
+                else:
+                    raise Unsupported(f"unsupported mvdecode missing code {mvc!r}")
+            else:
+                lhs = part
+            values.extend(self._stata_numlist(lhs))
+        vars_ = self._parse_var_segment(qual["main"], "mvdecode", allow_all=True)
+        mask = self._mask_code(qual)
+        return [f"df = _mvdecode_stata(df, {vars_!r}, {values!r}, mask={mask})"]
+
+    def cmd_mvencode(self, text, toks, stmt):
+        body, options = self._body_and_options(text, toks)
+        qual = self._split_qualifiers(body)
+        if qual["weight"] is not None:
+            raise Unsupported("mvencode does not allow weights")
+        self._check_options(options, {"mv", "override"})
+        if "mv" not in options or options["mv"] is True:
+            raise Unsupported("mvencode needs mv()")
+        if "override" in options and options["override"] is not True:
+            raise Unsupported("mvencode override takes no argument")
+        parts = [p.strip() for p in str(options["mv"]).split("\\")]
+        if any(not p for p in parts):
+            raise Unsupported("empty mvencode rule")
+        if len(parts) > 1:
+            raise Unsupported("mvencode supports a single mv(#) or mv(.=#) rule")
+        part = parts[0]
+        if "=" in part:
+            lhs, rhs = part.split("=", 1)
+            lhs = lhs.strip()
+            if lhs == "else":
+                raise Unsupported("mvencode else= is not supported")
+            if re.fullmatch(r"\.[a-z]", lhs):
+                raise Unsupported("extended missing values .a-.z are not supported")
+            if lhs != ".":
+                raise Unsupported(f"unsupported mvencode missing code {lhs!r}")
+            target = self._parse_stata_number(rhs)
+        else:
+            target = self._parse_stata_number(part)
+        vars_ = self._parse_var_segment(qual["main"], "mvencode", allow_all=True)
+        mask = self._mask_code(qual)
+        override = "override" in options
+        return [f"df = _mvencode_stata(df, {vars_!r}, {target!r}, override={override!r}, mask={mask})"]
+
+    def cmd_contract(self, text, toks, stmt):
+        body, options = self._body_and_options(text, toks)
+        qual = self._split_qualifiers(body)
+        if qual["weight"] is not None:
+            raise Unsupported("contract weights are not supported")
+        self._check_options(options, {"freq", "nomiss", "zero"})
+        freq_name = "_freq"
+        if "freq" in options:
+            if options["freq"] is True:
+                raise Unsupported("contract freq() needs a variable name")
+            freq_name = self._require_plain_var(self._opt_string(options["freq"]))
+        vars_ = self._parse_var_segment(qual["main"], "contract", allow_all=True)
+        if vars_ is not None and freq_name in vars_:
+            raise Unsupported("contract freq() conflicts with varlist")
+        mask = self._mask_code(qual)
+        return [
+            f"df = _contract(df, {vars_!r}, {freq_name!r}, nomiss={'nomiss' in options!r}, "
+            f"zero={'zero' in options!r}, mask={mask})"
+        ]
+
+    def cmd_fillin(self, text, toks, stmt):
+        body, options = self._body_and_options(text, toks)
+        self._check_options(options, set())
+        qual = self._split_qualifiers(body)
+        if qual["if"] is not None or qual["in"] is not None or qual["weight"] is not None:
+            raise Unsupported("fillin does not support if/in qualifiers or weights")
+        vars_ = self._parse_var_segment(qual["main"], "fillin")
+        if "_fillin" in vars_:
+            raise Unsupported("fillin cannot use _fillin in varlist")
+        return [f"df = _fillin_stata(df, {vars_!r})"]
+
+    def cmd_joinby(self, text, toks, stmt):
+        body, options = self._body_and_options(text, toks)
+        if options:
+            name = next(iter(options))
+            raise Unsupported(f"joinby option {name}() is not supported")
+        btoks = lex_statement(body)
+        using_idx = None
+        for i, t in enumerate(btoks):
+            if t.depth == 0 and t.type == "NAME" and t.value == "using":
+                using_idx = i
+                break
+        if using_idx is None:
+            raise Unsupported("joinby needs using")
+        for t in btoks[:using_idx]:
+            if t.depth == 0 and t.type == "NAME" and t.value in ("if", "in"):
+                raise Unsupported("joinby if/in qualifiers are not supported")
+        varpart = body[: btoks[using_idx].start].strip()
+        filepart = body[btoks[using_idx].end :].strip()
+        if not filepart:
+            raise Unsupported("joinby needs a filename")
+        keys = None
+        if varpart:
+            keys = [self._require_plain_var(v) for v in self._var_tokens(varpart)]
+            if not keys:
+                raise Unsupported("joinby has an empty varlist")
+        path_py = self._path_py(filepart)
+        return [
+            f"_right = pd.read_stata(_stata_path({path_py}), convert_categoricals=False)",
+            f"df = _joinby_stata(df, _right, {keys!r})",
+        ]
 
     def cmd_merge(self, text, toks, stmt):
         body, options = self._body_and_options(text, toks)

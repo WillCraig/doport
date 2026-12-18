@@ -89,7 +89,7 @@ Unchecked items are the visible roadmap.
 - [x] `preserve` / `restore`
 - [x] `cd`, `label define`/`values`/`data`/`variable` (tracked for `decode`; otherwise no output effect)
 - [x] `set seed` (fixes the NumPy seed), other `set` options ignored as no-ops
-- [ ] `mvdecode` / `mvencode`, `contract`, `fillin`, `joinby`
+- [x] `mvdecode` / `mvencode` (numeric varlists incl. `_all`, `if`/`in`, `mv()` value/range rules, `mvencode` `override`; system missing only — extended missing codes `.a`–`.z` and `else=` not supported), `contract` (`freq()`, `nomiss`, `zero`, `if`/`in`; weights and `cfreq()`/`percent()`/`cpercent()`/`float`/`format()` not supported), `fillin`, `joinby` (pairwise cross-product join on explicit or common keys; `unmatched()`, `update`, `replace`, `merge()` not supported)
 
 ### Estimation
 

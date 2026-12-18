@@ -956,6 +956,164 @@ def _collapse(dframe, byvars, specs, mask=None):
     return pd.DataFrame([row]).reset_index(drop=True)
 
 
+def _mvdecode_stata(dframe, vars_, values, mask=None):
+    d = dframe.copy()
+    cols = list(d.columns) if vars_ is None else list(vars_)
+    rowmask = np.ones(len(d), dtype=bool) if mask is None else np.asarray(mask, dtype=bool)
+    for c in cols:
+        if c not in d.columns:
+            raise KeyError(f"mvdecode: variable {c} not found")
+        if not pd.api.types.is_numeric_dtype(d[c]):
+            continue
+        hits = pd.Series(rowmask & d[c].isin(values).to_numpy(dtype=bool), index=d.index)
+        if hits.any():
+            if not pd.api.types.is_float_dtype(d[c]):
+                d[c] = d[c].astype(float)
+            d.loc[hits, c] = np.nan
+    return d
+
+
+def _mvencode_stata(dframe, vars_, target, override=False, mask=None):
+    d = dframe.copy()
+    cols = list(d.columns) if vars_ is None else list(vars_)
+    numeric_cols = []
+    for c in cols:
+        if c not in d.columns:
+            raise KeyError(f"mvencode: variable {c} not found")
+        if pd.api.types.is_numeric_dtype(d[c]):
+            numeric_cols.append(c)
+    if not override:
+        for c in numeric_cols:
+            present = pd.to_numeric(d[c], errors="coerce").dropna()
+            if bool((present == target).any()):
+                raise ValueError(f"mvencode: value {target} is already used in variable {c}; use override")
+    rowmask = np.ones(len(d), dtype=bool) if mask is None else np.asarray(mask, dtype=bool)
+    for c in numeric_cols:
+        miss = pd.Series(d[c].isna().to_numpy(dtype=bool) & rowmask, index=d.index)
+        if miss.any():
+            if not pd.api.types.is_float_dtype(d[c]):
+                d[c] = d[c].astype(float)
+            d.loc[miss, c] = target
+    return d
+
+
+def _unique_levels(s):
+    seen = []
+    has_missing = False
+    for v in s.tolist():
+        if _is_missing_scalar(v):
+            has_missing = True
+        elif v not in seen:
+            seen.append(v)
+    try:
+        seen = sorted(seen)
+    except TypeError:
+        seen = sorted(seen, key=lambda v: str(v))
+    if has_missing:
+        seen.append(np.nan)
+    return seen
+
+
+def _contract(dframe, vars_, freq_name="_freq", nomiss=False, zero=False, mask=None):
+    sub = dframe.copy()
+    if mask is not None:
+        sub = sub.loc[np.asarray(mask, dtype=bool)].copy()
+    cols = list(sub.columns) if vars_ is None else list(vars_)
+    if not cols:
+        raise ValueError("contract: varlist is empty")
+    for c in cols:
+        if c not in sub.columns:
+            raise KeyError(f"contract: variable {c} not found")
+    if freq_name in cols:
+        raise ValueError(f"contract: freq variable {freq_name} conflicts with varlist")
+    if nomiss:
+        sub = sub.dropna(subset=cols)
+    if zero:
+        levels = [_unique_levels(sub[c]) for c in cols]
+        out = pd.DataFrame(list(itertools.product(*levels)), columns=cols) if all(levels) else pd.DataFrame(columns=cols)
+        if len(sub):
+            counts = sub.groupby(cols, dropna=False, sort=False).size().reset_index(name="__n__")
+            out = out.merge(counts, on=cols, how="left") if len(out) else out.assign(__n__=pd.Series(dtype=float))
+        else:
+            out["__n__"] = pd.Series(dtype=float)
+        if len(out):
+            out[freq_name] = out["__n__"].fillna(0).astype(int)
+        else:
+            out[freq_name] = pd.Series(dtype=int)
+        out = out[cols + [freq_name]]
+    elif len(sub):
+        out = sub.groupby(cols, dropna=False, sort=False).size().reset_index(name=freq_name)
+        out[freq_name] = out[freq_name].astype(int)
+    else:
+        out = pd.DataFrame({c: pd.Series(dtype=sub[c].dtype) for c in cols})
+        out[freq_name] = pd.Series(dtype=int)
+    if len(out):
+        out = out.sort_values(by=cols, na_position="last", kind="mergesort").reset_index(drop=True)
+    else:
+        out = out.reset_index(drop=True)
+    return out[cols + [freq_name]]
+
+
+def _fillin_stata(dframe, vars_):
+    cols = list(vars_)
+    if not cols:
+        raise ValueError("fillin: varlist is empty")
+    for c in cols:
+        if c not in dframe.columns:
+            raise KeyError(f"fillin: variable {c} not found")
+    if "_fillin" in dframe.columns:
+        raise ValueError("fillin: variable _fillin already exists")
+    levels = [_unique_levels(dframe[c]) for c in cols]
+    sentinel = object()
+
+    def _key(row):
+        return tuple(sentinel if _is_missing_scalar(v) else v for v in row)
+
+    present = {_key(row) for row in dframe[cols].itertuples(index=False, name=None)}
+    new_rows = []
+    if all(levels):
+        for combo in itertools.product(*levels):
+            if _key(combo) in present:
+                continue
+            row = {c: v for c, v in zip(cols, combo)}
+            for c in dframe.columns:
+                if c in row:
+                    continue
+                if pd.api.types.is_string_dtype(dframe[c]) or dframe[c].dtype == object:
+                    row[c] = ""
+                else:
+                    row[c] = np.nan
+            new_rows.append(row)
+    out = dframe.copy()
+    out["_fillin"] = 0
+    if new_rows:
+        newdf = pd.DataFrame(new_rows, columns=list(dframe.columns) + ["_fillin"])
+        newdf["_fillin"] = 1
+        out = pd.concat([out, newdf], ignore_index=True)
+    out = out.sort_values(by=cols, na_position="last", kind="mergesort").reset_index(drop=True)
+    return out[list(dframe.columns) + ["_fillin"]]
+
+
+def _joinby_stata(left, right, keys=None):
+    if keys is None:
+        keys = [c for c in left.columns if c in right.columns]
+        if not keys:
+            raise ValueError("joinby: no variables in common")
+    else:
+        keys = list(keys)
+        if not keys:
+            raise ValueError("joinby: empty varlist")
+        for k in keys:
+            if k not in left.columns or k not in right.columns:
+                raise KeyError(f"joinby: key variable {k} not found in both datasets")
+    overlap = [c for c in left.columns if c in right.columns and c not in keys]
+    l = left.sort_values(by=keys, na_position="last", kind="mergesort").reset_index(drop=True)
+    r = right.sort_values(by=keys, na_position="last", kind="mergesort").reset_index(drop=True)
+    if overlap:
+        r = r.drop(columns=overlap)
+    return pd.merge(l, r, on=keys, how="inner", sort=False).reset_index(drop=True)
+
+
 def _reshape_pattern(stub):
     if "@" in stub:
         pre, post = stub.split("@", 1)
