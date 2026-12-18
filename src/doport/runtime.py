@@ -2472,6 +2472,12 @@ def _fit_model(yvar, specs, family="ols", fe_vars=(), cluster_var=None, vce="una
             _llf = float(rres.llf)
     except Exception:
         _llf = None
+    _ll0 = None
+    try:
+        if family != "ols" and hasattr(rres, "llnull") and rres.llnull is not None:
+            _ll0 = float(rres.llnull)
+    except Exception:
+        _ll0 = None
     # public params exclude FE dummies (absorbed), keep spec order then _cons
     fe_set = set(fe_names)
     public = [nm for nm in keep_names if nm not in fe_set]
@@ -2510,6 +2516,8 @@ def _fit_model(yvar, specs, family="ols", fe_vars=(), cluster_var=None, vce="una
         "llr": _llr,
         "llr_pvalue": _llr_pvalue,
         "llf": _llf,
+        "ll0": _ll0,
+        "weighted": bool(wvals is not None),
         "irr": bool(irr),
         "or": bool(or_display),
         "llr_df": float(len([nm for nm in ordered if nm != "_cons" and not nm.startswith("/cut")])),
@@ -3131,6 +3139,12 @@ def _fit_glm(yvar, specs, glm_family="binomial", glm_link="logit", denom_var=Non
         deviance = _fb_dev
         pearson = _fb_pear
     mu = fam.link.inverse(eta)
+    _glm_ll0 = None
+    try:
+        if fit is not None and cmd_name != "glm" and getattr(fit, "llnull", None) is not None:
+            _glm_ll0 = float(fit.llnull)
+    except Exception:
+        _glm_ll0 = None
     res = {
         "params": params, "bse": bse, "pvalues": pvals, "tvalues": tvals,
         "cov": cov, "nobs": int(len(sub)), "df_resid": float(len(sub) - len(keep)),
@@ -3141,7 +3155,9 @@ def _fit_glm(yvar, specs, glm_family="binomial", glm_link="logit", denom_var=Non
         "sample": sub, "sample_index": list(sub.index),
         "fitted_sample": pd.Series(np.asarray(mu, dtype=float), index=sub.index),
         "cluster_var": None, "vce": "unadjusted", "level": level,
-        "llf": float(fit.llf) if fit is not None else _fb_llf, "deviance": deviance, "pearson": pearson,
+        "llf": float(fit.llf) if fit is not None else _fb_llf,
+        "ll0": _glm_ll0,
+        "weighted": bool(wvals is not None), "deviance": deviance, "pearson": pearson,
         "wald": wald, "wald_df": wald_df, "wald_pvalue": wald_p,
         "llr": None, "f_stat": None,
     }
@@ -4052,6 +4068,154 @@ def _nlcom(specs, level=95, df=None, eform=False, post=False, noheader=False):
         globals()["_e"] = _e_from(res)
     _print_nlcom(res, noheader=noheader)
     return res
+
+
+def _estat_ic(res, n=None, df=None, mode=None):
+    if not res or "family" not in res:
+        raise ValueError("estat ic: no estimates available")
+    fam = res.get("family")
+    if fam not in ("ols", "logit", "probit", "poisson", "nbreg", "ologit", "glm", "mlogit"):
+        raise ValueError(f"estat ic is not supported after {fam}")
+    if res.get("fe_vars") or res.get("re") or res.get("svy") or res.get("weighted"):
+        raise ValueError("estat ic is not supported for weighted, fixed-effects, random-effects, or svy models")
+    if fam == "ols":
+        s = res.get("sample")
+        fitted = res.get("fitted_sample")
+        yvar = res.get("yvar")
+        if s is None or fitted is None or yvar not in s.columns:
+            raise ValueError("estat ic: OLS estimation sample is unavailable")
+        y = pd.to_numeric(s[yvar], errors="coerce").to_numpy(dtype=float)
+        fitv = fitted.reindex(s.index).to_numpy(dtype=float) if isinstance(fitted, pd.Series) else pd.Series(np.asarray(fitted, dtype=float), index=s.index).to_numpy(dtype=float)
+        rss = float(((y - fitv) ** 2).sum())
+        tss = float(((y - y.mean()) ** 2).sum())
+        n_obs = int(len(y))
+        if rss <= 0 or n_obs <= 0:
+            raise ValueError("estat ic: invalid residual sum of squares")
+        llf = -0.5 * n_obs * (np.log(2 * np.pi) + np.log(rss / n_obs) + 1.0)
+        ll0 = -0.5 * n_obs * (np.log(2 * np.pi) + np.log(tss / n_obs) + 1.0) if tss > 0 else None
+    else:
+        llf = res.get("llf")
+        if llf is None or llf != llf:
+            raise ValueError(f"estat ic: {fam} did not store a log likelihood")
+        llf = float(llf)
+        ll0 = res.get("ll0")
+        try:
+            ll0 = float(ll0) if ll0 is not None else None
+        except Exception:
+            ll0 = None
+        if ll0 is not None and ll0 != ll0:
+            ll0 = None
+        if fam == "mlogit" and ll0 is None:
+            llr = res.get("llr")
+            ll0 = float(llf - float(llr) / 2.0) if llr is not None else None
+        if fam == "glm" and res.get("cmd_name") == "glm":
+            ll0 = None
+    if fam == "mlogit":
+        cov_full = res.get("cov_full")
+        if cov_full is None:
+            raise ValueError("estat ic: mlogit parameter matrix is unavailable")
+        k_default = int(np.asarray(cov_full).shape[0])
+    elif fam == "nbreg":
+        names = list(res["params"].index)
+        k_default = len(names) - (1 if "/lnalpha" in names and "alpha" in names else 0)
+    else:
+        k_default = len(res["params"]) if "params" in res else 0
+    if k_default <= 0:
+        raise ValueError("estat ic: no estimated parameters")
+    k = float(df) if df is not None else float(k_default)
+    if not k > 0:
+        raise ValueError("estat ic: df() must be positive")
+    n_default = res.get("nobs")
+    if n_default is None:
+        raise ValueError("estat ic: number of observations is unavailable")
+    N = float(n) if n is not None else float(n_default)
+    if not N > 0:
+        raise ValueError("estat ic: n() must be positive")
+    aic = -2.0 * llf + 2.0 * k
+    bic = -2.0 * llf + k * np.log(N)
+    aicc = aic + 2.0 * k * (k + 1.0) / (N - k - 1.0) if N - k - 1.0 > 0 else float("nan")
+    caic = -2.0 * llf + k * (np.log(N) + 1.0)
+    model = "."
+    ll0_s = "." if ll0 is None or ll0 != ll0 else _fmt_num(ll0)
+    if mode == "all":
+        print("Information criteria")
+        print("")
+        print("Model N ll(null) ll(model) df")
+        print(f"{model} {_fmt_num(N)} {ll0_s} {_fmt_num(llf)} {_fmt_num(k)}")
+        print("")
+        print("Note: BIC, AICc, and CAIC use N = number of observations.")
+        print("      See [R] IC note.")
+        print("")
+        print("Model AIC BIC AICc CAIC")
+        print(f"{model} {_fmt_num(aic)} {_fmt_num(bic)} {_fmt_num(aicc)} {_fmt_num(caic)}")
+        print("")
+        print("Legend: AIC is Akaike's information criterion.")
+        print("        BIC is Bayesian information criterion.")
+        print("        AICc is corrected Akaike's information criterion.")
+        print("        CAIC is consistent Akaike's information criterion.")
+    else:
+        if mode == "aiccorrected":
+            label, val = "AICc", aicc
+        elif mode == "aicconsistent":
+            label, val = "CAIC", caic
+        else:
+            label, val = "AIC", aic
+        print("Akaike's information criterion and Bayesian information criterion")
+        print("")
+        print(f"Model N ll(null) ll(model) df {label} BIC")
+        print(f"{model} {_fmt_num(N)} {ll0_s} {_fmt_num(llf)} {_fmt_num(k)} {_fmt_num(val)} {_fmt_num(bic)}")
+        print("")
+        print("Note: BIC uses N = number of observations. See [R] IC note.")
+    return {"N": N, "ll0": ll0, "llf": llf, "df": k, "AIC": aic, "BIC": bic, "AICc": aicc, "CAIC": caic}
+
+
+def _estat_vif(res):
+    if not res or "family" not in res:
+        raise ValueError("estat vif: no estimates available")
+    if res.get("family") != "ols" or res.get("fe_vars") or res.get("re") or res.get("svy") or res.get("weighted"):
+        raise ValueError("estat vif is only supported after unweighted regress (no fixed/random effects or svy)")
+    if not res.get("add_const"):
+        raise ValueError("estat vif requires an intercept in the regression (uncentered VIF is not supported)")
+    if "specs" not in res or res.get("sample") is None:
+        raise ValueError("estat vif: model design is unavailable")
+    sub = res["sample"]
+    X, _names, _lv = _expand_terms(sub, res["specs"], dict(res.get("levels") or {}))
+    Xall = X.copy()
+    Xall.insert(0, "_cons", 1.0)
+    all_names = list(Xall.columns)
+    keep_idx, _dropped = _drop_collinear(Xall, all_names)
+    cols = {all_names[j]: np.asarray(Xall.iloc[:, j], dtype=float) for j in keep_idx}
+    pnames = [str(nm) for nm in res["params"].index if str(nm) != "_cons"]
+    missing = [nm for nm in pnames if nm not in cols]
+    if missing:
+        raise ValueError(f"estat vif: could not reconstruct regressor {missing[0]!r}")
+    if not pnames:
+        raise ValueError("estat vif: model has no independent variables")
+    P = np.column_stack([cols[nm] for nm in pnames])
+    n, p = P.shape
+    vifs = []
+    for j in range(p):
+        yj = P[:, j]
+        others = [P[:, i] for i in range(p) if i != j]
+        Z = np.column_stack([np.ones(n)] + others) if others else np.ones((n, 1))
+        coef, *_ = np.linalg.lstsq(Z, yj, rcond=None)
+        resid = yj - Z @ coef
+        sse = float(resid @ resid)
+        tss = float(((yj - yj.mean()) ** 2).sum())
+        if tss <= 0:
+            raise ValueError(f"estat vif: regressor {pnames[j]!r} has no variance")
+        denom = sse / tss
+        if denom <= 0:
+            raise ValueError(f"estat vif: perfect collinearity for {pnames[j]!r}")
+        vifs.append(1.0 / denom)
+    order = sorted(range(p), key=lambda j: (-vifs[j], j))
+    print("Variable VIF 1/VIF")
+    print("")
+    for j in order:
+        print(f"{pnames[j]} {vifs[j]:.2f} {1.0 / vifs[j]:.6f}")
+    print("")
+    print(f"Mean VIF {float(np.mean(vifs)):.2f}")
+    return {pnames[j]: vifs[j] for j in range(p)}
 
 
 def _margins_sample(res, mask=None):
