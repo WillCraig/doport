@@ -22,7 +22,7 @@ pip install doport
 Requires Python 3.11+. Optional extras:
 
 - `pip install "doport[fe]"` — pyfixest, for `reghdfe` multi-way fixed effects
-- `pip install "doport[excel]"` — openpyxl, for `import excel`
+- `pip install "doport[excel]"` — openpyxl, for `import excel` and `putexcel`
 - `pip install "doport[all]"` — everything
 
 From source: `pip install -e ".[dev]"` (also installs pytest and the test dependencies).
@@ -125,7 +125,7 @@ Unchecked items are the visible roadmap.
 - [x] `tabulate` one-way (frequencies, percents, cumulative, `gen()` dummies, `missing`, `nolab`) — two-way cell/row/col percentages and `matsize` tables not supported
 - [x] `count`, `describe` (bare form only), `display`
 - [x] `esttab` / `estout` / `outreg2` — TeX, CSV, and display tables; `keep()`/`drop()` (with wildcards), `b(%fmt)`, `se`, star thresholds, `scalars()`, `mtitles()`, `dec()`, `noconstant`, `append` — `cells()` supported only for `estpost tabstat` results (below), Excel/Word styles, `booktabs` styling options beyond display-ignored cosmetics not supported
-- [ ] `putexcel`, `putdocx`, `putpdf`
+- [x] `putexcel` (partial: `set` with `sheet()`/`modify`/`replace`/`sheet(..., replace)`, `A1`/range assignments of scalar expressions, `merge`, `nformat()` (named subset or quoted Excel format), `bold`/`italic`/`underline`/`strikeout`, horizontal/vertical alignment, `txtwrap`; needs the `excel` extra — `matrix()`, `formula()`, `etable`, returned results, `image()`, `open`/`save`/`using`, borders/fills/fonts, `overwritefmt`, and date options not supported) — `putdocx`/`putpdf` not supported
 - [x] `estpost tabstat` (partial: `c(stat)`/`columns(statistics)` required — Stata's default `columns(variables)` not supported — `statistics(mean sd count min max sum median)` (default `mean`), weights; `by()`/`fast` not supported) and `estadd local`/`scalar` (single stored-estimate target via `: estname`, usable via `esttab scalars()`)
 - [ ] Graphs (`twoway`, `histogram`, `graph`, `coefplot`, `marginsplot`, `grstyle`)
 
