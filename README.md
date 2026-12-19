@@ -110,7 +110,7 @@ Unchecked items are the visible roadmap.
 - [x] `nbreg` (NB2 mean dispersion, `irr` display, `offset()`/`exposure()`, robust/cluster SEs)
 - [x] `glm` (partial: binomial/poisson families with logit/probit/cloglog/log/identity/power links plus gaussian/normal with identity link (default family; OIM VCE, `noconstant`), binomial denominators, `offset()`/`exposure()` for binomial/poisson only; conventional OIM VCE only — gamma/nbinomial/igaussian families, non-identity gaussian links, weights/offset() for gaussian, and `vce(robust/cluster)` not supported), `cloglog`, `mlogit` (partial: `baseoutcome()`/`rrr` supported; weights and postestimation — `predict`/`margins`/`test`/`lincom`/`esttab` — not supported, except `estat ic`); `mprobit` pending
 - [ ] `sem` / `gsem`, `mixed`, survival models (`stcox`, `streg`)
-- [x] `xtlogit, fe` (partial: Chamberlain conditional logit with conventional VCE, `or` display, `predict, xb` — `re`/`pa`, weights, and `vce()` options not supported)
+- [x] `xtlogit` (partial: `xtlogit, fe` = Chamberlain conditional logit with conventional VCE, `or` display, `predict, xb`; `xtlogit`/`xtlogit, re` = random-effects logit via adaptive Gauss–Hermite quadrature (default 12 points; `intpoints()`/`intmethod(mvaghermite|ghermite)`, `noconstant`, `or` display, conventional OIM VCE, `/lnsig2u`/`sigma_u`/`rho`) — `pa`, weights, and `vce()` options not supported)
 - [ ] `bootstrap:` / `jackknife:` prefixes
 - [ ] `heckman` and other selection models
 
