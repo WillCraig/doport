@@ -194,3 +194,43 @@ def test_esttab_cells_noobs_suppresses_n(tmp_path):
     _, _, res = exec_do(tmp_path, src, dataframes={"in.dta": sample_df()})
     assert res.unverified_count == 0
     assert r"\(N\)" not in (tmp_path / "t.tex").read_text()
+
+
+def test_estpost_tabstat_wildcard_weighted_label_collabels_table1(tmp_path):
+    """NJABRM Table 1 pattern: `estpost tabstat varlist [aw=w], c(stat)` with
+    a wildcard varlist, then `esttab cells(...) label collabels(...)`."""
+    df = sample_df().assign(
+        anybreak=[0.0, 1.0, 1.0, 0.0, 1.0, 1.0, np.nan, 1.0],
+        shiftlength=[0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5, np.nan],
+        union=[0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 1.0],
+        acs_weight=[1.0, 2.0, 1.0, 1.0, 2.0, 1.0, 1.5, 2.0],
+    )
+    labels = {
+        "anybreak": "Has access to paid break",
+        "shiftlength": "Shift length (hours)",
+        "union": "Union member",
+    }
+    df.to_stata(tmp_path / "in.dta", write_index=False, variable_labels=labels)
+    src = (
+        'use "in.dta", clear\n'
+        "estpost tabstat anybreak shift* union [aw=acs_weight], c(stat) stat(mean sd)\n"
+        'esttab using "table1.tex", replace cells("mean(fmt(2)) sd(fmt(2))") ///\n'
+        '    label nonumber booktabs title("Descriptives for Model Covariates") ///\n'
+        '    collabels("Mean or Proportion" "Std Dev")\n'
+    )
+    ns, _, res = exec_do(tmp_path, src)
+    assert res.unverified_count == 0
+    assert ns["_last"]["vars"] == ["anybreak", "shiftlength", "union"]
+    text = (tmp_path / "table1.tex").read_text()
+    assert " & Mean or Proportion & Std Dev \\\\" in text
+    for var, label in labels.items():
+        vals = df[var]
+        w = df["acs_weight"]
+        ok = vals.notna() & w.notna()
+        v, wt = vals[ok].to_numpy(dtype=float), w[ok].to_numpy(dtype=float)
+        n = len(v)
+        mean = float(np.average(v, weights=wt))
+        wn = wt * (n / wt.sum())
+        sd = float(np.sqrt(((wn * (v - mean) ** 2).sum()) / (n - 1)))
+        assert f"{label} & {mean:.2f} & {sd:.2f} \\\\" in text
+    assert "anybreak" not in text and "shiftlength" not in text and "union" not in text
