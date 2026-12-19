@@ -3806,7 +3806,7 @@ class Translator:
         elif fe_mode == "xtfe":
             allowed |= {"fe", "re", "i", "t", "rhos", "theta"}
         elif fe_mode == "xtlogit":
-            allowed |= {"fe", "re", "pa", "i", "t"}
+            allowed |= {"fe", "re", "pa", "i", "t", "intmethod", "intpoints"}
         if family in ("logit", "probit", "poisson", "nbreg", "xtlogit"):
             allowed |= ml_ignore
         if family in ("logit", "probit", "poisson", "nbreg"):
@@ -3887,10 +3887,10 @@ class Translator:
             else:
                 xtre = True
         elif fe_mode == "xtlogit":
-            if "re" in options or "pa" in options:
-                raise Unsupported("xtlogit, re and pa are not supported (only fe)")
-            if "fe" not in options:
-                raise Unsupported("xtlogit without the fe option (random-effects default) is not supported")
+            if "pa" in options:
+                raise Unsupported("xtlogit, pa is not supported")
+            if "fe" in options and "re" in options:
+                raise Unsupported("xtlogit, fe and re cannot be combined")
             if "i" in options:
                 iv = self._var_tokens(str(options["i"]))
                 if len(iv) != 1:
@@ -3900,7 +3900,10 @@ class Translator:
                 panel_var = self.panel_var
             else:
                 raise Unsupported("xtlogit needs xtset or i(panelvar)")
-            fe_vars = [panel_var]
+            if "fe" in options:
+                fe_vars = [panel_var]
+            else:
+                fe_vars = []
         if "offset" in options:
             if family not in ("logit", "probit", "poisson", "nbreg"):
                 raise Unsupported("offset() only supported for logit/probit/poisson/nbreg")
@@ -3962,16 +3965,42 @@ class Translator:
             return wnotes + [f"_last = {re_call}", "_print_est(_last)"]
         if family == "xtlogit":
             if wpy:
-                raise Unsupported("weighted xtlogit, fe is not supported")
+                raise Unsupported("weighted xtlogit is not supported")
             if vce != "unadjusted":
-                raise Unsupported("xtlogit, fe with vce() options is not supported (conventional only)")
-            fe_kwargs = [f"level={level!r}"]
+                raise Unsupported("xtlogit with vce() options is not supported (conventional only)")
+            if "fe" in options:
+                if "intmethod" in options or "intpoints" in options:
+                    raise Unsupported("xtlogit intmethod()/intpoints() are only supported with random effects")
+                fe_kwargs = [f"level={level!r}"]
+                if or_flag:
+                    fe_kwargs.append("or_display=True")
+                if mask:
+                    fe_kwargs.append(f"sample_mask=({mask})")
+                fe_call = f"_fit_xtlogit_fe({depvar!r}, {specs!r}, {panel_var!r}, " + ", ".join(fe_kwargs) + ")"
+                return wnotes + [f"_last = {fe_call}", "_print_est(_last)"]
+            intpoints = 12
+            if "intpoints" in options:
+                ipv = str(options["intpoints"]).strip()
+                if not re.fullmatch(r"\d+", ipv):
+                    raise Unsupported("xtlogit intpoints() must be an integer")
+                intpoints = int(ipv)
+            intmethod = "mvaghermite"
+            if "intmethod" in options:
+                intmethod = str(options["intmethod"]).strip().lower()
+                if intmethod not in ("mvaghermite", "ghermite"):
+                    raise Unsupported("xtlogit intmethod() must be mvaghermite or ghermite")
+            re_kwargs = [
+                f"level={level!r}",
+                f"add_const={add_const}",
+                f"intpoints={intpoints}",
+                f"intmethod={intmethod!r}",
+            ]
             if or_flag:
-                fe_kwargs.append("or_display=True")
+                re_kwargs.append("or_display=True")
             if mask:
-                fe_kwargs.append(f"sample_mask=({mask})")
-            fe_call = f"_fit_xtlogit_fe({depvar!r}, {specs!r}, {panel_var!r}, " + ", ".join(fe_kwargs) + ")"
-            return wnotes + [f"_last = {fe_call}", "_print_est(_last)"]
+                re_kwargs.append(f"sample_mask=({mask})")
+            re_call = f"_fit_xtlogit_re({depvar!r}, {specs!r}, {panel_var!r}, " + ", ".join(re_kwargs) + ")"
+            return wnotes + [f"_last = {re_call}", "_print_est(_last)"]
         call = f"_fit_model({depvar!r}, {specs!r}, family={family!r}, " + ", ".join(kwargs) + ")"
         return wnotes + [f"_last = {call}", "_print_est(_last)"]
 
@@ -4371,7 +4400,7 @@ class Translator:
                 raise Unsupported("predict outcome() must be a literal category number")
             kind = "pr"
         if self._last_family == "xtlogit" and kind in ("pr", "mu", "residuals"):
-            raise Unsupported("predict, pr/mu/residuals after xtlogit, fe is not supported (only xb/default)")
+            raise Unsupported("predict, pr/mu/residuals after xtlogit is not supported (only xb/default)")
         mask = self._mask_code(qual)
         oc_arg = f", outcome={outcome}" if outcome else ""
         code = f"_predict(_last, kind={kind!r}{oc_arg})"
@@ -4420,7 +4449,7 @@ class Translator:
         if self._last_family == "mlogit":
             raise Unsupported("margins after mlogit is not supported")
         if self._last_family == "xtlogit":
-            raise Unsupported("margins after xtlogit, fe is not supported")
+            raise Unsupported("margins after xtlogit is not supported")
         body, options = self._body_and_options(text, toks)
         self._check_options(options, {"dydx", "at", "post", "predict", "over", "subpop", "vce", "nose", "mcompare", "atmeans"})
         if "post" in options or "predict" in options:

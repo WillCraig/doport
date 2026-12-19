@@ -150,26 +150,6 @@ def test_xtlogit_fe_predict_pr_unsupported(tmp_path):
     assert res.unverified_count == 1
 
 
-def test_xtlogit_re_unsupported(tmp_path):
-    df = _panel()
-    ns, out, res = exec_do(
-        tmp_path,
-        'use "in.dta", clear\nxtset id year\nxtlogit y x w, re\n',
-        dataframes={"in.dta": df},
-    )
-    assert res.unverified_count == 1
-
-
-def test_xtlogit_bare_is_re_unsupported(tmp_path):
-    df = _panel()
-    ns, out, res = exec_do(
-        tmp_path,
-        'use "in.dta", clear\nxtset id year\nxtlogit y x w\n',
-        dataframes={"in.dta": df},
-    )
-    assert res.unverified_count == 1
-
-
 def test_xtlogit_fe_weighted_unsupported(tmp_path):
     df = _panel()
     df["wt"] = 1.0

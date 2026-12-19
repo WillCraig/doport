@@ -28,6 +28,7 @@ try:
     from scipy import stats as _stats
     from scipy.optimize import minimize as _scipy_minimize
     from scipy.special import gammaln as _gammaln
+    from scipy.special import logsumexp as _logsumexp
     from statsmodels.miscmodels.ordinal_model import OrderedModel
 except Exception as _e:  # pragma: no cover
     raise ImportError("doport output needs statsmodels and scipy") from _e
@@ -3709,6 +3710,279 @@ def _fit_xtlogit_fe(yvar, specs, panel_var, level=95, or_display=False, sample_m
     return res
 
 
+def _fit_xtlogit_re(
+    yvar,
+    specs,
+    panel_var,
+    level=95,
+    or_display=False,
+    add_const=True,
+    sample_mask=None,
+    intpoints=12,
+    intmethod="mvaghermite",
+    cmd_name="xtlogit, re",
+):
+    """xtlogit / xtlogit, re: random-effects logit on Gaussian panel effects.
+
+    Default likelihood uses M-point adaptive Gauss-Hermite quadrature
+    (Stata's mvaghermite, M=12) with inner posterior-mean/variance
+    adaptation and outer fixed-quadrature maximization until the adaptive
+    log likelihood stabilizes, mirroring Stata's adapted-then-frozen
+    quadrature schedule. ``intmethod="ghermite"`` uses non-adaptive
+    Gauss-Hermite quadrature. Conventional OIM VCE for coefficients and
+    /lnsig2u; no weights and no robust/cluster VCE.
+    """
+    d = _df()
+    specs = list(specs)
+    needed = [yvar] + _spec_vars(specs) + [panel_var]
+    mask = pd.Series(True, index=d.index)
+    for c in needed:
+        mask &= d[c].notna()
+    if sample_mask is not None:
+        sm_arr = np.asarray(sample_mask, dtype=bool)
+        if len(sm_arr) == len(d):
+            mask &= pd.Series(sm_arr, index=d.index)
+    sub = d.loc[mask].copy()
+    levels_store: dict = {}
+    X, names, levels_store = _expand_terms(sub, specs, levels_store)
+    seen = set()
+    uniq_idx = []
+    for j, nm in enumerate(names):
+        if nm not in seen:
+            seen.add(nm)
+            uniq_idx.append(j)
+    Xv = X.to_numpy(dtype=float)[:, uniq_idx] if X.shape[1] else np.zeros((len(sub), 0))
+    slope_names = [names[j] for j in uniq_idx]
+    y = pd.to_numeric(sub[yvar], errors="coerce").to_numpy(dtype=float)
+    if len(y) and not np.all(np.isin(y, (0.0, 1.0))):
+        raise ValueError("xtlogit, re requires a binary (0/1) dependent variable")
+    full_cols = ([np.ones(len(sub))] if add_const else []) + [Xv[:, j] for j in range(Xv.shape[1])]
+    full_names = (["_cons"] if add_const else []) + slope_names
+    Mfull = np.column_stack(full_cols) if full_cols else np.zeros((len(sub), 0))
+    keep = _rank_keep(Mfull)
+    kept_names = [full_names[j] for j in keep]
+    dropped = [nm for nm in full_names if nm not in kept_names]
+    Xs = Mfull[:, keep] if keep else np.zeros((len(sub), 0))
+    if Xs.shape[1] == 0:
+        raise RuntimeError("xtlogit, re: no regressors retained")
+    codes, uniques = pd.factorize(sub[panel_var], sort=False)
+    codes = np.asarray(codes)
+    n_groups = int(len(uniques))
+    order = np.argsort(codes, kind="stable")
+    codes_s = codes[order]
+    y_s = y[order]
+    X_s = Xs[order]
+    counts = np.bincount(codes_s, minlength=n_groups)
+    bounds = np.r_[0, np.cumsum(counts)[:-1]]
+    K = Xs.shape[1]
+    D = K + 1
+    M = int(intpoints)
+    if M < 2 or M > 200:
+        raise RuntimeError("xtlogit intpoints() must be between 2 and 200")
+    if intmethod not in ("mvaghermite", "ghermite"):
+        raise RuntimeError(f"xtlogit: unknown intmethod {intmethod}")
+    nodes, weights = np.polynomial.hermite.hermgauss(M)
+    logw = np.log(weights)
+    nodes2 = nodes * nodes
+    sgn = (1.0 - 2.0 * y_s)[:, None]
+
+    def _adapt(theta):
+        beta = theta[:-1]
+        s2 = max(float(np.exp(theta[-1])), 1e-300)
+        eta = X_s @ beta
+        mu = np.zeros(n_groups)
+        sd = np.ones(n_groups)
+        for _ in range(200):
+            tau = np.sqrt(2.0) * sd[:, None] * nodes[None, :] + mu[:, None]
+            logF = -np.logaddexp(0.0, sgn * (eta[:, None] + tau[codes_s, :]))
+            logprod = np.add.reduceat(logF, bounds, axis=0)
+            logpost = logw[None, :] + nodes2[None, :] - tau * tau / (2.0 * s2) + logprod
+            ew = np.exp(logpost - np.max(logpost, axis=1, keepdims=True))
+            p = ew / ew.sum(axis=1, keepdims=True)
+            mu_new = (p * tau).sum(axis=1)
+            var_new = (p * (tau - mu_new[:, None]) ** 2).sum(axis=1)
+            sd_new = np.sqrt(np.maximum(var_new, 1e-300))
+            ch = max(float(np.max(np.abs(mu_new - mu))), float(np.max(np.abs(sd_new - sd))))
+            mu, sd = mu_new, sd_new
+            if ch < 1e-12:
+                break
+        return mu, sd
+
+    def _make_fixed_fg(mu, sd):
+        tau = np.sqrt(2.0) * sd[:, None] * nodes[None, :] + mu[:, None]
+        tau_obs = tau[codes_s, :]
+        const = logw[None, :] + nodes2[None, :]
+        log_scale = np.log(np.sqrt(2.0) * sd) - 0.5 * np.log(2.0 * np.pi)
+
+        def fg(theta):
+            beta = theta[:-1]
+            lns2 = float(theta[-1])
+            s2 = max(float(np.exp(lns2)), 1e-300)
+            eta = X_s @ beta
+            z = eta[:, None] + tau_obs
+            logF = -np.logaddexp(0.0, sgn * z)
+            logprod = np.add.reduceat(logF, bounds, axis=0)
+            logterm = const - tau * tau / (2.0 * s2) + logprod
+            mxl = np.max(logterm, axis=1, keepdims=True)
+            ew = np.exp(logterm - mxl)
+            sumw = ew.sum(axis=1, keepdims=True)
+            ll = float(np.sum(mxl[:, 0] + np.log(sumw[:, 0]) + log_scale - 0.5 * lns2))
+            p = ew / sumw
+            prob = 1.0 / (1.0 + np.exp(-np.clip(z, -500.0, 500.0)))
+            r = (y_s[:, None] - prob) * p[codes_s, :]
+            gb = X_s.T @ r.sum(axis=1)
+            gl = float(np.sum(-0.5 + (p * tau * tau).sum(axis=1) / (2.0 * s2)))
+            return -ll, -np.r_[gb, gl]
+
+        return fg
+
+    def _make_ghermite_fg():
+        def fg(theta):
+            beta = theta[:-1]
+            lns2 = float(theta[-1])
+            s2 = max(float(np.exp(lns2)), 1e-300)
+            sigma = float(np.sqrt(s2))
+            eta = X_s @ beta
+            step = np.sqrt(2.0) * sigma * nodes
+            z = eta[:, None] + step[None, :]
+            logF = -np.logaddexp(0.0, sgn * z)
+            logprod = np.add.reduceat(logF, bounds, axis=0)
+            logterm = logw[None, :] - 0.5 * np.log(np.pi) + logprod
+            mxl = np.max(logterm, axis=1, keepdims=True)
+            ew = np.exp(logterm - mxl)
+            sumw = ew.sum(axis=1, keepdims=True)
+            ll = float(np.sum(mxl[:, 0] + np.log(sumw[:, 0])))
+            p = ew / sumw
+            prob = 1.0 / (1.0 + np.exp(-np.clip(z, -500.0, 500.0)))
+            r = (y_s[:, None] - prob) * p[codes_s, :]
+            gb = X_s.T @ r.sum(axis=1)
+            gl = float((r * (0.5 * step)[None, :]).sum())
+            return -ll, -np.r_[gb, gl]
+
+        return fg
+
+    # pooled logit starting values (and comparison likelihood for the rho=0 test)
+    theta = np.zeros(D)
+    pool_ll = np.nan
+    try:
+        pool_fit = sm.Logit(y_s, X_s).fit(disp=0, maxiter=100)
+        theta[:-1] = np.asarray(pool_fit.params, dtype=float)
+        pool_ll = float(pool_fit.llf)
+        theta[-1] = 0.0
+    except Exception:
+        mean_y = float(np.mean(y_s)) if len(y_s) else 0.5
+        if "_cons" in kept_names:
+            c = min(max(mean_y, 1e-6), 1.0 - 1e-6)
+            theta[kept_names.index("_cons")] = float(np.log(c / (1.0 - c)))
+        theta[-1] = 0.0
+        try:
+            pool_ll = float(sm.Logit(y_s, X_s).fit(disp=0, maxiter=100).llf)
+        except Exception:
+            pool_ll = np.nan
+
+    if intmethod == "ghermite":
+        fg_final = _make_ghermite_fg()
+        opt = _scipy_minimize(fg_final, theta, jac=True, method="BFGS", options={"gtol": 1e-7, "maxiter": 500})
+        theta = np.asarray(opt.x, dtype=float)
+        mu = sd = None
+        fg_final = _make_ghermite_fg()
+    else:
+        ll_adapt_prev = None
+        mu = sd = None
+        for _cyc in range(25):
+            mu, sd = _adapt(theta)
+            fg = _make_fixed_fg(mu, sd)
+            opt = _scipy_minimize(fg, theta, jac=True, method="BFGS", options={"gtol": 1e-7, "maxiter": 500})
+            theta_new = np.asarray(opt.x, dtype=float)
+            mu_n, sd_n = _adapt(theta_new)
+            ll_ad = -_make_fixed_fg(mu_n, sd_n)(theta_new)[0]
+            delta_theta = float(np.max(np.abs(theta_new - theta)))
+            theta = theta_new
+            stable_ll = ll_adapt_prev is not None and abs(ll_ad - ll_adapt_prev) <= 1e-9 * max(1.0, abs(ll_ad))
+            ll_adapt_prev = ll_ad
+            if delta_theta < 1e-7 and stable_ll:
+                break
+        mu, sd = _adapt(theta)
+        fg_final = _make_fixed_fg(mu, sd)
+    llf = -float(fg_final(theta)[0])
+
+    # observed information matrix: numerical Jacobian of the analytic gradient
+    h = 1e-4
+    H = np.zeros((D, D))
+    for j in range(D):
+        ej = np.zeros(D)
+        ej[j] = h
+        gp = -fg_final(theta + ej)[1]
+        gm = -fg_final(theta - ej)[1]
+        H[:, j] = (gp - gm) / (2.0 * h)
+    H = 0.5 * (H + H.T)
+    try:
+        Vfull = np.linalg.inv(-H)
+    except np.linalg.LinAlgError:
+        Vfull = np.linalg.pinv(-H)
+    bse_full = np.sqrt(np.maximum(np.diag(Vfull), 0.0))
+    z_full = theta / np.where(bse_full > 0, bse_full, np.nan)
+    p_full = 2.0 * _stats.norm.sf(np.abs(z_full))
+
+    display_names = [nm for nm in slope_names if nm in kept_names]
+    if "_cons" in kept_names:
+        display_names.append("_cons")
+    didx = [kept_names.index(nm) for nm in display_names]
+    params = pd.Series({nm: float(theta[kept_names.index(nm)]) for nm in display_names}, dtype=float)
+    bse = pd.Series({nm: float(bse_full[kept_names.index(nm)]) for nm in display_names}, dtype=float)
+    tvals = pd.Series({nm: float(z_full[kept_names.index(nm)]) for nm in display_names}, dtype=float)
+    pvals = pd.Series({nm: float(p_full[kept_names.index(nm)]) for nm in display_names}, dtype=float)
+    cov = pd.DataFrame(Vfull[np.ix_(didx, didx)], index=display_names, columns=display_names) if didx else pd.DataFrame()
+    slope_idx = [i for i, nm in enumerate(kept_names) if nm != "_cons"]
+    if slope_idx:
+        bs = theta[slope_idx]
+        Vs = Vfull[np.ix_(slope_idx, slope_idx)]
+        try:
+            wald = float(bs @ np.linalg.solve(Vs, bs))
+        except np.linalg.LinAlgError:
+            wald = float(bs @ np.linalg.pinv(Vs) @ bs)
+        wald_df = float(len(slope_idx))
+        wald_p = float(_stats.chi2.sf(wald, wald_df))
+    else:
+        wald, wald_df, wald_p = np.nan, 0.0, np.nan
+    lns2 = float(theta[-1])
+    se_lns2 = float(bse_full[-1])
+    s2 = float(np.exp(lns2))
+    sigma_u = float(np.exp(0.5 * lns2))
+    sigma_u_se = float(0.5 * sigma_u * se_lns2)
+    rho = float(s2 / (s2 + np.pi ** 2 / 3.0))
+    rho_se = float(rho * (1.0 - rho) * se_lns2)
+    if pool_ll == pool_ll and llf == llf:
+        chibar2 = max(2.0 * (llf - pool_ll), 0.0)
+        rho_lr_p = float(0.5 * _stats.chi2.sf(chibar2, 1)) if chibar2 > 0 else 0.5
+    else:
+        chibar2, rho_lr_p = None, None
+    res = {
+        "params": params, "bse": bse, "pvalues": pvals, "tvalues": tvals,
+        "cov": cov, "nobs": int(len(sub)), "df_resid": float(max(len(sub) - K, 0)),
+        "r2": None, "family": "xtlogit", "re": True, "cmd_name": cmd_name,
+        "yvar": yvar, "specs": specs, "levels": levels_store,
+        "fe_vars": [], "add_const": add_const, "dropped": dropped,
+        "sample": sub, "sample_index": list(sub.index),
+        "fitted_sample": None, "cluster_var": None,
+        "vce": "unadjusted", "level": level, "panel_var": panel_var,
+        "or": bool(or_display), "n_groups": n_groups,
+        "ln_sig2u": lns2, "ln_sig2u_se": se_lns2,
+        "sigma_u": sigma_u, "sigma_u_se": sigma_u_se,
+        "rho": rho, "rho_se": rho_se,
+        "rho_lr_chibar2": chibar2, "rho_lr_pvalue": rho_lr_p,
+        "llf": float(llf), "ll0": float(pool_ll) if pool_ll == pool_ll else None,
+        "llr": None, "f_stat": None,
+        "wald": wald, "wald_df": wald_df, "wald_pvalue": wald_p,
+        "n_quad": M, "intmethod": intmethod,
+        "scalars": {"ll": float(llf), "chi2": float(wald), "df_m": float(wald_df)},
+    }
+    globals()["_last"] = res
+    globals()["_estimates"]["__last__"] = res
+    globals()["_e"] = _e_from(res)
+    return res
+
+
 def _glm_link_obj(link_name, power=1.0):
     if link_name == "probit":
         return sm.families.links.Probit()
@@ -4469,7 +4743,9 @@ def _print_est(res):
         print(f"R2 within = {_fmt_num(res['r2_within'])}")
         print(f"R2 between = {_fmt_num(res['r2_between'])}")
         print(f"R2 overall = {_fmt_num(res['r2_overall'])}")
-    if res.get("sigma_u") is not None and res["sigma_u"] == res["sigma_u"]:
+    if res.get("family") == "xtlogit" and res.get("re"):
+        pass  # sigma_u/rho with SEs and the rho=0 LR test print after the table
+    elif res.get("sigma_u") is not None and res["sigma_u"] == res["sigma_u"]:
         print(f"sigma_u = {_fmt_num(res['sigma_u'])}")
         print(f"sigma_e = {_fmt_num(res['sigma_e'])}")
         print(f"rho = {_fmt_num(res['rho'])}")
@@ -4492,6 +4768,23 @@ def _print_est(res):
             print(f"{nm} {_fmt_num(float(np.exp(coef)))} {_fmt_num(float(np.exp(coef) * se))} {_fmt_num(tv)} {_fmt_num(pv)} {_fmt_num(float(np.exp(lo)))} {_fmt_num(float(np.exp(hi)))}")
         else:
             print(f"{nm} {_fmt_num(coef)} {_fmt_num(se)} {_fmt_num(tv)} {_fmt_num(pv)} {_fmt_num(lo)} {_fmt_num(hi)}")
+    if res.get("family") == "xtlogit" and res.get("re"):
+        crit = float(_stats.norm.ppf(1 - alpha / 2))
+        lns2 = float(res["ln_sig2u"])
+        se_lns2 = float(res["ln_sig2u_se"])
+        print(
+            f"/lnsig2u {_fmt_num(lns2)} {_fmt_num(se_lns2)} "
+            f"{_fmt_num(lns2 - crit * se_lns2)} {_fmt_num(lns2 + crit * se_lns2)}"
+        )
+        print(f"sigma_u = {_fmt_num(res['sigma_u'])}")
+        print(f"sigma_u_se = {_fmt_num(res['sigma_u_se'])}")
+        print(f"rho = {_fmt_num(res['rho'])}")
+        print(f"rho_se = {_fmt_num(res['rho_se'])}")
+        if res.get("rho_lr_chibar2") is not None:
+            print(
+                f"LR test of rho=0: chibar2(01) = {_fmt_num(res['rho_lr_chibar2'])} "
+                f"Prob >= chibar2 = {_fmt_num(res['rho_lr_pvalue'])}"
+            )
     for nm in res.get("dropped", []):
         print(f"note: {nm} omitted because of collinearity")
 
