@@ -75,7 +75,7 @@ def test_cli_translate_and_check(tmp_path, capsys):
 
 def test_cli_translate_strict(tmp_path):
     bad = tmp_path / "bad.do"
-    bad.write_text("graph twoway scatter y x\n")
+    bad.write_text("twoway lfit y x\n")
     rc = main(["translate", str(bad), "--strict"])
     assert rc == 1
     assert bad.with_suffix(".py").is_file()

@@ -1,0 +1,41 @@
+# Stata manual [XT] xtlogit, Example 1 (p.10): random-effects logit
+# on union.dta: xtlogit union age grade not_smsa south##c.year (26,200 obs,
+# 4,434 groups; default adaptive Gauss-Hermite quadrature, 12 points).
+# Coefficients and SEs match the manual's printed 7-digit values; sigma_u,
+# rho and their delta-method SEs follow from /lnsig2u. Number of obs, log
+# likelihood, Wald chi2 and the rho=0 LR test (chibar2(01)) are checked too.
+name: stata_manual_xtlogit_re
+source: "Stata 18 [XT] xtlogit manual, Example 1 (p.10): https://www.stata.com/manuals18/xtxtlogit.pdf (data: https://www.stata-press.com/data/r18/union.dta)"
+data:
+  url: "https://www.stata-press.com/data/r18/union.dta"
+  filename: union.dta
+stata: |
+  use "union.dta", clear
+  xtset idcode year
+  xtlogit union age grade not_smsa south##c.year
+status: active
+expected:
+  - {label: "Number of obs", value: 26200}
+  - {label: "Wald chi2(6)", value: 227.46}
+  - {label: "Log likelihood", value: -10540.274}
+  - {label: "age coef", value: 0.0156732}
+  - {label: "age se", value: 0.0149895}
+  - {label: "grade coef", value: 0.0870851}
+  - {label: "grade se", value: 0.0176476}
+  - {label: "not_smsa coef", value: -0.2511884}
+  - {label: "not_smsa se", value: 0.0823508}
+  - {label: "1.south coef", value: -2.839112}
+  - {label: "1.south se", value: 0.6413116}
+  - {label: "year coef", value: -0.0068604}
+  - {label: "year se", value: 0.0156575}
+  - {label: "1.south#c.year coef", value: 0.0238506}
+  - {label: "1.south#c.year se", value: 0.0079732}
+  - {label: "_cons coef", value: -3.009365}
+  - {label: "_cons se", value: 0.8414963}
+  - {label: "/lnsig2u coef", value: 1.749366}
+  - {label: "/lnsig2u se", value: 0.0470017}
+  - {label: "sigma_u", value: 2.398116}
+  - {label: "sigma_u se", value: 0.0563577}
+  - {label: "rho", value: 0.6361098}
+  - {label: "rho se", value: 0.0108797}
+  - {label: "LR test of rho=0 chibar2(01)", value: 6004.43}

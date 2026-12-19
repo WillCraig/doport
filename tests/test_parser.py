@@ -115,12 +115,12 @@ def test_bare_estimation_scalars(tmp_path):
 def test_unsupported_is_unverified_not_partial(tmp_path):
     ns, out, res = exec_do(
         tmp_path,
-        "use \"in.dta\", clear\ngraph twoway scatter y x\nivreg y (x = g)\n",
+        "use \"in.dta\", clear\ntwoway lfit y x\nivreg y (x = g)\n",
         dataframes={"in.dta": sample_df()},
     )
     assert res.unverified_count == 2
     assert "# UNVERIFIED" in res.code
-    assert "graph twoway scatter y x" in res.code
+    assert "twoway lfit y x" in res.code
 
 
 def test_else_block_execution(tmp_path):

@@ -216,11 +216,63 @@ def test_glm_poisson_exposure(tmp_path):
         assert _has_num(out, v)
 
 
+def test_glm_gaussian_matches_ols_ground_truth(tmp_path):
+    rng = np.random.default_rng(47)
+    n = 120
+    x = rng.normal(size=n)
+    z = rng.normal(size=n)
+    y = 1.5 + 0.7 * x - 0.4 * z + rng.normal(scale=1.8, size=n)
+    df = pd.DataFrame({"y": y, "x": x, "z": z})
+    ns, out, res = exec_do(
+        tmp_path,
+        'use "in.dta", clear\nglm y x z\n',
+        dataframes={"in.dta": df},
+    )
+    assert res.unverified_count == 0
+    X = np.column_stack([np.ones(n), x, z])
+    beta = np.linalg.solve(X.T @ X, X.T @ y)
+    resid = y - X @ beta
+    rss = float(resid @ resid)
+    k = X.shape[1]
+    scale = rss / (n - k)
+    cov = scale * np.linalg.inv(X.T @ X)
+    se = np.sqrt(np.diag(cov))
+    llf = -0.5 * n * (np.log(2.0 * np.pi * rss / n) + 1.0)
+    for v in list(beta) + list(se):
+        assert _has_num(out, float(v))
+    for v in (scale, llf, rss):
+        assert _has_num(out, float(v))
+    assert ns["_last"]["glm_family"] == "gaussian"
+    assert ns["_last"]["glm_link"] == "identity"
+
+    # family(normal) is a Stata synonym; link(identity) is explicit; noconstant.
+    ns2, out2, res2 = exec_do(
+        tmp_path,
+        'use "in.dta", clear\nglm y x z, family(normal) link(identity) noconstant\n',
+        dataframes={"in.dta": df},
+    )
+    assert res2.unverified_count == 0
+    Xc = np.column_stack([x, z])
+    beta_c = np.linalg.solve(Xc.T @ Xc, Xc.T @ y)
+    resid_c = y - Xc @ beta_c
+    rss_c = float(resid_c @ resid_c)
+    scale_c = rss_c / (n - Xc.shape[1])
+    se_c = np.sqrt(np.diag(scale_c * np.linalg.inv(Xc.T @ Xc)))
+    for v in list(beta_c) + list(se_c) + [scale_c]:
+        assert _has_num(out2, float(v))
+
+
 def test_glm_unsupported_forms(tmp_path):
     rng = np.random.default_rng(41)
-    df = pd.DataFrame({"y": rng.normal(size=50), "x": rng.normal(size=50)})
+    df = pd.DataFrame({"y": rng.normal(size=50), "x": rng.normal(size=50), "w": 1.0})
     for src in (
         'use "in.dta", clear\nglm y x, family(gamma) link(log)\n',
+        'use "in.dta", clear\nglm y x, family(igaussian)\n',
+        'use "in.dta", clear\nglm y x, family(gaussian) link(log)\n',
+        'use "in.dta", clear\nglm y x, family(gaussian) link(power 0.5)\n',
+        'use "in.dta", clear\nglm y x [aw=w], family(gaussian)\n',
+        'use "in.dta", clear\nglm y x, family(gaussian) offset(x)\n',
+        'use "in.dta", clear\nglm y x, family(gaussian x)\n',
         'use "in.dta", clear\nglm y x, family(poisson) vce(robust)\n',
         'use "in.dta", clear\nglm y x, family(poisson) link(opower 0)\n',
     ):

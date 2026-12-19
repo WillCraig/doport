@@ -22,7 +22,10 @@ pip install doport
 Requires Python 3.11+. Optional extras:
 
 - `pip install "doport[fe]"` — pyfixest, for `reghdfe` multi-way fixed effects
-- `pip install "doport[excel]"` — openpyxl, for `import excel`
+- `pip install "doport[excel]"` — openpyxl, for `import excel` and `putexcel`
+- `pip install "doport[graphs]"` — matplotlib, for `twoway`, `histogram`, `coefplot`, `marginsplot`, and `graph export`
+- `pip install "doport[docx]"` — python-docx, for `putdocx`
+- `pip install "doport[pdf]"` — reportlab, for `putpdf`
 - `pip install "doport[all]"` — everything
 
 From source: `pip install -e ".[dev]"` (also installs pytest and the test dependencies).
@@ -89,7 +92,7 @@ Unchecked items are the visible roadmap.
 - [x] `preserve` / `restore`
 - [x] `cd`, `label define`/`values`/`data`/`variable` (tracked for `decode`; otherwise no output effect)
 - [x] `set seed` (fixes the NumPy seed), other `set` options ignored as no-ops
-- [ ] `mvdecode` / `mvencode`, `contract`, `fillin`, `joinby`
+- [x] `mvdecode` / `mvencode` (numeric varlists incl. `_all`, `if`/`in`, `mv()` value/range rules, `mvencode` `override`; system missing only — extended missing codes `.a`–`.z` and `else=` not supported), `contract` (`freq()`, `nomiss`, `zero`, `if`/`in`; weights and `cfreq()`/`percent()`/`cpercent()`/`float`/`format()` not supported), `fillin`, `joinby` (pairwise cross-product join on explicit or common keys; `unmatched()`, `update`, `replace`, `merge()` not supported)
 
 ### Estimation
 
@@ -105,18 +108,18 @@ Unchecked items are the visible roadmap.
 - [x] `test`, `testparm` (linear hypotheses)
 - [x] `ivregress 2sls` / `liml` — endogenous/instrument parentheses, `i.` instruments, `vce(robust)`/`vce(cluster var)`, `small`; `gmm`/`cue` estimators not supported
 - [x] `nbreg` (NB2 mean dispersion, `irr` display, `offset()`/`exposure()`, robust/cluster SEs)
-- [x] `glm` (partial: binomial/poisson families with logit/probit/cloglog/log/identity/power links, binomial denominators, `offset()`/`exposure()`; conventional OIM VCE only — gaussian/gamma/nbinomial families and `vce(robust/cluster)` not supported), `cloglog`, `mlogit` (partial: `baseoutcome()`/`rrr` supported; weights and postestimation — `predict`/`margins`/`test`/`lincom`/`esttab` — not supported); `mprobit` pending
+- [x] `glm` (partial: binomial/poisson families with logit/probit/cloglog/log/identity/power links plus gaussian/normal with identity link (default family; OIM VCE, `noconstant`), binomial denominators, `offset()`/`exposure()` for binomial/poisson only; conventional OIM VCE only — gamma/nbinomial/igaussian families, non-identity gaussian links, weights/offset() for gaussian, and `vce(robust/cluster)` not supported), `cloglog`, `mlogit` (partial: `baseoutcome()`/`rrr` supported; weights and postestimation — `predict`/`margins`/`test`/`lincom`/`esttab` — not supported, except `estat ic`); `mprobit` pending
 - [ ] `sem` / `gsem`, `mixed`, survival models (`stcox`, `streg`)
-- [x] `xtlogit, fe` (partial: Chamberlain conditional logit with conventional VCE, `or` display, `predict, xb` — `re`/`pa`, weights, and `vce()` options not supported)
+- [x] `xtlogit` (partial: `xtlogit, fe` = Chamberlain conditional logit with conventional VCE, `or` display, `predict, xb`; `xtlogit`/`xtlogit, re` = random-effects logit via adaptive Gauss–Hermite quadrature (default 12 points; `intpoints()`/`intmethod(mvaghermite|ghermite)`, `noconstant`, `or` display, conventional OIM VCE, `/lnsig2u`/`sigma_u`/`rho`) — `pa`, weights, and `vce()` options not supported)
 - [ ] `bootstrap:` / `jackknife:` prefixes
 - [ ] `heckman` and other selection models
 
 ### Postestimation
 
 - [x] `predict` (`xb`, `pr`, `mu`/`predict`, `residuals`; `outcome(n)` for `ologit`)
-- [x] `margins` (partial: `dydx(var)` for one variable, categorical margins `margins i.var` / `margins c.var`, interaction cells `margins a#b`/`a##b`, multiple varlist terms, bare `margins`, `at(...)` single/multi-variable incl. numlist ranges and `(mean)`/`(median)`/`(pN)` statistic forms, `atmeans`, `subpop()` as an if-style qualifier, `over()` single variable) — `post`, `predict()`, `vce(unconditional)` not supported
+- [x] `margins` (partial: `dydx(varlist)` for continuous variables and factor variables (discrete change from base, including factor interactions), `dydx(*)`/`dydx(all)`, categorical margins `margins i.var` / `margins c.var`, interaction cells `margins a#b`/`a##b`, multiple varlist terms, bare `margins`, `at(...)` single/multi-variable incl. numlist ranges and `(mean)`/`(median)`/`(pN)` statistic forms, `atmeans`, `subpop()` as an if-style qualifier, `over()` single variable) — `dydx()` interaction terms and `c.` prefixes, `dydx()`/`at()` combined with continuous variables, multi-variable `over()`, `post`, `predict()`, `vce(unconditional)` not supported
 - [x] `estimates store` / `restore` / `drop` / `clear`, `eststo` (named, unnamed, `eststo clear`)
-- [x] `lincom` (linear combinations of coefficients — bare names, `_b[]`/`coef[]`, factor levels; `or`/`irr` display transforms, `level()`, `df()`; nonlinear expressions unsupported), `nlcom` (nonlinear combinations via the delta method — single/multiple named or block-named expressions, `_b[...]`/`coef[...]` references, common functions (`exp`, `ln`/`log`, `sqrt`, `abs`, `normal`, `min`/`max`, ...), `level()`/`df()`/`eform`/`noheader`, `post` with bare redisplay and `r(b)`/`r(V)` storage; multi-equation `_b[eq:coef]` not supported), `suest`, `estat` pending
+- [x] `lincom` (linear combinations of coefficients — bare names, `_b[]`/`coef[]`, factor levels; `or`/`irr` display transforms, `level()`, `df()`; nonlinear expressions unsupported), `nlcom` (nonlinear combinations via the delta method — single/multiple named or block-named expressions, `_b[...]`/`coef[...]` references, common functions (`exp`, `ln`/`log`, `sqrt`, `abs`, `normal`, `min`/`max`, ...), `level()`/`df()`/`eform`/`noheader`, `post` with bare redisplay and `r(b)`/`r(V)` storage; multi-equation `_b[eq:coef]` not supported), `estat ic` (AIC/BIC/AICc/CAIC, `n()`, `df()`, `aiccorrected`/`aicconsistent`/`all` after `regress`, `logit`, `probit`, `poisson`, `nbreg`, `ologit`, `glm`, `cloglog`, `mlogit` when unweighted and no FE/svy), `estat vif` (centered VIF after unweighted `regress` with an intercept; `uncentered` and non-OLS models unsupported) — `suest` and other `estat` subcommands (`classification`, `gof`, `summarize`, `vce`, ...) pending/unsupported
 - [ ] postestimation after fixed-effects models (`margins` after `areg`/`reghdfe`/`xtreg, fe`)
 
 ### Output
@@ -125,9 +128,11 @@ Unchecked items are the visible roadmap.
 - [x] `tabulate` one-way (frequencies, percents, cumulative, `gen()` dummies, `missing`, `nolab`) — two-way cell/row/col percentages and `matsize` tables not supported
 - [x] `count`, `describe` (bare form only), `display`
 - [x] `esttab` / `estout` / `outreg2` — TeX, CSV, and display tables; `keep()`/`drop()` (with wildcards), `b(%fmt)`, `se`, star thresholds, `scalars()`, `mtitles()`, `dec()`, `noconstant`, `append` — `cells()` supported only for `estpost tabstat` results (below), Excel/Word styles, `booktabs` styling options beyond display-ignored cosmetics not supported
-- [ ] `putexcel`, `putdocx`, `putpdf`
-- [x] `estpost tabstat` (partial: `c(stat)`, `stat(mean sd count min max sum median)`, weights; `by()`/`fast` not supported) and `estadd local`/`scalar` (usable via `esttab scalars()`)
-- [ ] Graphs (`twoway`, `histogram`, `graph`, `coefplot`, `marginsplot`, `grstyle`)
+- [x] `putexcel` (partial: `set` with `sheet()`/`modify`/`replace`/`sheet(..., replace)`, `A1`/range assignments of scalar expressions, `merge`, `nformat()` (named subset or quoted Excel format), `bold`/`italic`/`underline`/`strikeout`, horizontal/vertical alignment, `txtwrap`; needs the `excel` extra — `matrix()`, `formula()`, `etable`, returned results, `image()`, `open`/`save`/`using`, borders/fills/fonts, `overwritefmt`, and date options not supported)
+- [x] `putdocx` (partial: `begin`, `clear`, `paragraph`, `text` with `bold`/`italic`/`underline` runs, `table name = (rows, cols)` with `table name(i,j) = (expr)` cells and the same run formatting, `save` with `replace`; needs the `docx` extra — `begin`/`paragraph`/other table options, `append`/`using`/`pagebreak`, other formatting and contents forms not supported)
+- [x] `putpdf` (partial: `begin`, `clear`, `paragraph`, `text` with `bold`/`italic`/`underline` runs, `table name = (rows, cols)` with `table name(i,j) = (expr)` cells and the same run formatting, `save` with `replace`; needs the `pdf` extra — `begin`/`paragraph`/other table options, `image`/`append`/`using`/`pagebreak`, other formatting and contents forms not supported)
+- [x] `estpost tabstat` (partial: `c(stat)`/`columns(statistics)` required — Stata's default `columns(variables)` not supported — `statistics(mean sd count min max sum median)` (default `mean`), weights; `by()`/`fast` not supported) and `estadd local`/`scalar` (single stored-estimate target via `: estname`, usable via `esttab scalars()`)
+- [x] Graphs (partial: `twoway scatter`/`line`/`connected`/`bar` (one y vs one x, `if`/`in`, line `sort`/`cmissing()`, bar `base()`/`barwidth()`/`baroffset()`/`horizontal`), `histogram` (continuous: default `bins` rule, `bins()`/`bin()`/`width()`/`start()`, `density`/`fraction`/`frequency`/`percent`, `if`/`in`), `coefplot` (last or named stored estimates, coefficient markers and model-level CIs), `marginsplot` (bare form after a single last `margins` result: categorical/`at()`/`dydx()`/interaction-cell margins and `over()` series, plotted with the same 95% z CIs as `margins`), and `graph export` to PNG/PDF/SVG with `replace`; needs the `graphs` extra — weights, multiple y variables/overlaid plots, `histogram` `discrete`/density overlays/`by()`, other `graph` subcommands, `coefplot`/`marginsplot` options and `grstyle` not supported; titling/legend/axis-label/scheme options are accepted as display-only no-ops)
 
 ### Programming and macros
 

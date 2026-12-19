@@ -44,6 +44,7 @@ class Unsupported(Exception):
 
 
 VAR_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+NUM_TOKEN_RE = re.compile(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?")
 FACTOR_COMP_RE = re.compile(
     r"^(?:(?P<kind>ib\d+|i\d*|bn\d*|b\d*|o|c)\.)?(?P<var>[A-Za-z_][A-Za-z0-9_]*)$"
 )
@@ -69,7 +70,34 @@ ALIASES = {
     "loc": "local",
     "mat": "matrix",
     "eret": "ereturn",
+    "hist": "histogram",
 }
+
+_GRAPH_DISPLAY_OPTIONS = frozenset({
+    "title", "subtitle", "xtitle", "ytitle", "note", "caption",
+    "legend", "scheme", "xsize", "ysize", "graphregion", "plotregion",
+    "xlabel", "ylabel",
+})
+
+_PUTEXCEL_NFORMATS = {
+    "number": "0",
+    "number_d2": "0.00",
+    "number_sep": "#,##0",
+    "number_sep_d2": "#,##0.00",
+    "number_sep_negbra": "#,##0_);(#,##0)",
+    "number_sep_negbrared": "#,##0_);[Red](#,##0)",
+    "number_d2_sep_negbra": "#,##0.00_);(#,##0.00)",
+    "number_d2_sep_negbrared": "#,##0.00_);[Red](#,##0.00)",
+    "percent": "0%",
+    "percent_d2": "0.00%",
+    "scientific_d2": "0.00E+00",
+    "fraction_onedig": "# ?/?",
+    "fraction_twodig": "# ??/??",
+    "date": "m/d/yyyy",
+    "text": "@",
+}
+
+_PUTEXCEL_RESULTSET_RE = re.compile(r"^(e|r)(scalar|macro|matrix)(n(ame(s)?)?)?s?$|^(e|r)names$")
 
 PREFIXES = ("bysort", "by", "quietly", "noisily", "capture", "capt", "cap", "surely", "qui", "svy")
 BY_COMMANDS = {
@@ -1428,7 +1456,10 @@ class Translator:
         if method is None:
             raise Unsupported(f"unsupported command '{cmd_raw}'")
         lines = method(text, toks, stmt)
-        if canonical in ("merge", "append", "collapse", "reshape", "drop", "keep", "rename", "clear"):
+        if canonical in (
+            "merge", "append", "collapse", "reshape", "contract", "fillin", "joinby",
+            "drop", "keep", "rename", "clear",
+        ):
             self._known_columns = None
             self._known_labels = {}
         return lines
@@ -1611,6 +1642,552 @@ class Translator:
         path_py = self._path_py(filepart)
         expr = "df" + (f"[{varlist!r}]" if varlist else "")
         return [f"{expr}.to_csv(_stata_path({path_py}), sep={delim!r}, index=False)"]
+
+    # -- graphs --------------------------------------------------------------
+
+    def _graph_check_options(self, options, allowed):
+        for name in options:
+            if name in allowed or name in _GRAPH_DISPLAY_OPTIONS:
+                continue
+            raise Unsupported(f"graph option {name}() is not supported")
+
+    def _graph_expr_option(self, options, name):
+        val = options[name]
+        if val is True or not str(val).strip():
+            raise Unsupported(f"graph option {name}() needs a numeric argument")
+        return self._expr(str(val))
+
+    def _twoway_plot_impl(self, kind, rest, options):
+        kind = kind.lower()
+        if kind not in ("scatter", "line", "connected", "bar"):
+            raise Unsupported(f"twoway {kind} is not supported")
+        qual = self._split_qualifiers(rest)
+        if qual["weight"]:
+            raise Unsupported(f"twoway {kind} with weights is not supported")
+        vars_ = self._var_tokens(qual["main"]) if qual["main"].strip() else []
+        if len(vars_) != 2:
+            raise Unsupported(f"twoway {kind} requires exactly one y variable and one x variable")
+        for v in vars_:
+            self._require_plain_var(v)
+        allowed = set()
+        if kind in ("line", "connected"):
+            allowed = {"sort", "cmissing"}
+        elif kind == "bar":
+            allowed = {"vertical", "horizontal", "base", "barwidth", "baroffset"}
+        self._graph_check_options(options, allowed)
+        kwargs = []
+        mask = self._mask_code(qual)
+        if mask:
+            kwargs.append(f"mask={mask}")
+        if kind in ("line", "connected"):
+            sort_flag = False
+            if "sort" in options:
+                if options["sort"] is not True:
+                    raise Unsupported("twoway sort(varlist) is not supported")
+                sort_flag = True
+            cmissing_flag = True
+            if "cmissing" in options:
+                val = options["cmissing"]
+                if not isinstance(val, str) or val.strip().lower() not in ("y", "n"):
+                    raise Unsupported("twoway cmissing() must be y or n")
+                cmissing_flag = val.strip().lower() == "y"
+            kwargs += [f"sort={sort_flag!r}", f"cmissing={cmissing_flag!r}"]
+        if kind == "bar":
+            if "vertical" in options and options["vertical"] is not True:
+                raise Unsupported("twoway bar vertical takes no argument")
+            if "horizontal" in options and options["horizontal"] is not True:
+                raise Unsupported("twoway bar horizontal takes no argument")
+            if "vertical" in options and "horizontal" in options:
+                raise Unsupported("twoway bar vertical and horizontal conflict")
+            if "base" in options:
+                kwargs.append(f"base=({self._graph_expr_option(options, 'base')})")
+            if "barwidth" in options:
+                kwargs.append(f"barwidth=({self._graph_expr_option(options, 'barwidth')})")
+            if "baroffset" in options:
+                kwargs.append(f"baroffset=({self._graph_expr_option(options, 'baroffset')})")
+            kwargs.append(f"horizontal={'horizontal' in options!r}")
+        tail = ", " + ", ".join(kwargs) if kwargs else ""
+        return [f"_graph_twoway({kind!r}, {vars_[0]!r}, {vars_[1]!r}{tail})"]
+
+    def cmd_twoway(self, text, toks, stmt):
+        body, options = self._body_and_options(text, toks)
+        btoks = lex_statement(body)
+        if not btoks:
+            raise Unsupported("twoway needs a plottype")
+        kind = btoks[0].value.lower()
+        rest = body[btoks[0].end:].strip()
+        return self._twoway_plot_impl(kind, rest, options)
+
+    def cmd_scatter(self, text, toks, stmt):
+        body, options = self._body_and_options(text, toks)
+        return self._twoway_plot_impl("scatter", body, options)
+
+    def cmd_line(self, text, toks, stmt):
+        body, options = self._body_and_options(text, toks)
+        return self._twoway_plot_impl("line", body, options)
+
+    def _graph_export_impl(self, rest, options):
+        self._check_options(options, {"replace"})
+        if not rest.strip():
+            raise Unsupported("graph export needs a filename")
+        path_py = self._path_py(rest)
+        static = self._static_path_str(rest)
+        if static is not None:
+            ext = Path(static).suffix.lower()
+            if ext not in (".png", ".pdf", ".svg"):
+                raise Unsupported(
+                    f"graph export {ext or 'filename without suffix'} is not supported (png/pdf/svg only)"
+                )
+        return [f"_graph_export({path_py}, replace={'replace' in options!r})"]
+
+    def cmd_graph(self, text, toks, stmt):
+        body, options = self._body_and_options(text, toks)
+        btoks = lex_statement(body)
+        if not btoks:
+            raise Unsupported("graph needs a subcommand")
+        sub = btoks[0].value.lower()
+        rest = body[btoks[0].end:].strip()
+        if sub == "twoway":
+            tt = lex_statement(rest)
+            if not tt:
+                raise Unsupported("graph twoway needs a plottype")
+            kind = tt[0].value.lower()
+            return self._twoway_plot_impl(kind, rest[tt[0].end:].strip(), options)
+        if sub == "export":
+            return self._graph_export_impl(rest, options)
+        raise Unsupported(f"graph {sub} is not supported")
+
+    def cmd_coefplot(self, text, toks, stmt):
+        body, options = self._body_and_options(text, toks)
+        self._graph_check_options(options, set())
+        names = self._var_tokens(body) if body.strip() else []
+        if names:
+            entries = []
+            for nm in names:
+                self._require_plain_var(nm)
+                if nm not in self.stored_estimates:
+                    raise Unsupported(f"coefplot: estimates {nm!r} are not stored")
+                entries.append(f"({nm!r}, _estimates[{nm!r}])")
+            return [f"_graph_coefplot([{', '.join(entries)}])"]
+        return ["_graph_coefplot([('', _last)])"]
+
+    def cmd_marginsplot(self, text, toks, stmt):
+        body, options = self._body_and_options(text, toks)
+        if body.strip():
+            raise Unsupported("marginsplot arguments are not supported")
+        self._graph_check_options(options, set())
+        return ["_graph_marginsplot()"]
+
+    def cmd_histogram(self, text, toks, stmt):
+        body, options = self._body_and_options(text, toks)
+        qual = self._split_qualifiers(body)
+        if qual["weight"]:
+            raise Unsupported("histogram with weights is not supported")
+        vars_ = self._var_tokens(qual["main"]) if qual["main"].strip() else []
+        if len(vars_) != 1:
+            raise Unsupported("histogram requires exactly one variable")
+        v = vars_[0]
+        self._require_plain_var(v)
+        allowed = {"bins", "bin", "width", "start", "density", "fraction", "frequency", "freq", "percent"}
+        self._graph_check_options(options, allowed)
+        if ("bins" in options or "bin" in options) and "width" in options:
+            raise Unsupported("histogram bins() and width() are alternatives")
+        if "bins" in options and "bin" in options:
+            raise Unsupported("histogram bins() specified twice")
+        scales = [k for k in ("density", "fraction", "frequency", "freq", "percent") if k in options]
+        if len(scales) > 1:
+            raise Unsupported("histogram scale options conflict")
+        scale = "density"
+        if scales:
+            sc = scales[0]
+            if options[sc] is not True:
+                raise Unsupported(f"histogram {sc} takes no argument")
+            scale = "frequency" if sc in ("frequency", "freq") else sc
+        kwargs = []
+        mask = self._mask_code(qual)
+        if mask:
+            kwargs.append(f"mask={mask}")
+        if "bins" in options:
+            kwargs.append(f"bins=({self._graph_expr_option(options, 'bins')})")
+        elif "bin" in options:
+            kwargs.append(f"bins=({self._graph_expr_option(options, 'bin')})")
+        if "width" in options:
+            kwargs.append(f"width=({self._graph_expr_option(options, 'width')})")
+        if "start" in options:
+            kwargs.append(f"start=({self._graph_expr_option(options, 'start')})")
+        kwargs.append(f"scale={scale!r}")
+        return [f"_graph_histogram({v!r}, " + ", ".join(kwargs) + ")"]
+
+    # -- putexcel -------------------------------------------------------------
+
+    @staticmethod
+    def _putexcel_col_num(letters: str) -> int:
+        n = 0
+        for ch in letters.upper():
+            n = n * 26 + (ord(ch) - 64)
+        return n
+
+    def _putexcel_validate_cell(self, cell: str) -> str:
+        m = re.fullmatch(r"([A-Za-z]{1,3})([0-9]+)", cell)
+        if not m:
+            raise Unsupported(f"putexcel cell {cell!r} is not supported (use A1 notation)")
+        col = self._putexcel_col_num(m.group(1))
+        row = int(m.group(2))
+        if col < 1 or col > 16384 or row < 1 or row > 1048576:
+            raise Unsupported(f"putexcel cell {cell!r} is outside Excel .xlsx bounds")
+        return cell.upper()
+
+    def _putexcel_cellref(self, toks, i):
+        t = toks[i]
+        if t.depth != 0 or t.type != "NAME" or not re.fullmatch(r"[A-Za-z]{1,3}[0-9]+", t.value):
+            return None
+        cell1 = self._putexcel_validate_cell(t.value)
+        ref = cell1
+        end_idx = i
+        if (
+            i + 2 < len(toks)
+            and toks[i + 1].depth == 0
+            and toks[i + 1].value == ":"
+            and toks[i + 2].depth == 0
+            and toks[i + 2].type == "NAME"
+            and re.fullmatch(r"[A-Za-z]{1,3}[0-9]+", toks[i + 2].value)
+        ):
+            cell2 = self._putexcel_validate_cell(toks[i + 2].value)
+            m1 = re.fullmatch(r"([A-Za-z]{1,3})([0-9]+)", cell1)
+            m2 = re.fullmatch(r"([A-Za-z]{1,3})([0-9]+)", cell2)
+            c1, r1 = self._putexcel_col_num(m1.group(1)), int(m1.group(2))
+            c2, r2 = self._putexcel_col_num(m2.group(1)), int(m2.group(2))
+            if c1 > c2 or r1 > r2:
+                raise Unsupported(f"putexcel invalid cell range {cell1}:{cell2}")
+            ref = f"{cell1}:{cell2}"
+            end_idx = i + 2
+        return ref, end_idx
+
+    def _putexcel_value_py(self, expr_text: str) -> str:
+        toks = lex_statement(expr_text)
+        if not toks:
+            raise Unsupported("putexcel: missing expression")
+        first = toks[0]
+        if first.type == "NAME":
+            low = first.value.lower()
+            special = {
+                "matrix", "mat", "matr", "matri",
+                "image", "picture", "pic", "pict", "pictu", "pictur",
+                "formula", "form", "formu", "formul",
+            }
+            if low in special and len(toks) > 1 and toks[1].value == "(":
+                raise Unsupported(f"putexcel {low}() output is not supported")
+            if low == "etable":
+                raise Unsupported("putexcel etable output is not supported")
+            if low in ("e*", "r*") or _PUTEXCEL_RESULTSET_RE.match(low):
+                raise Unsupported("putexcel returned-results export is not supported")
+            if low in ("e", "r") and len(toks) > 1 and toks[1].value == "*" and toks[1].start == first.end:
+                raise Unsupported("putexcel returned-results export is not supported")
+        return self._expr(expr_text)
+
+    def _putexcel_parse_specs(self, body: str):
+        toks = lex_statement(body)
+        for t in toks:
+            if t.depth == 0 and t.type == "NAME" and t.value.lower() == "using":
+                raise Unsupported("putexcel using syntax is not supported (use putexcel set)")
+        headers = []
+        i = 0
+        while i < len(toks):
+            t = toks[i]
+            if t.depth == 0 and t.type == "NAME" and re.fullmatch(r"[A-Za-z]{1,3}[0-9]+", t.value):
+                parsed = self._putexcel_cellref(toks, i)
+                if parsed:
+                    ref, end_idx = parsed
+                    nxt = end_idx + 1
+                    if nxt < len(toks) and toks[nxt].depth == 0 and toks[nxt].type == "EQUAL":
+                        headers.append((t.start, ref, toks[nxt].end))
+                        i = nxt + 1
+                        continue
+            i += 1
+        if headers:
+            if body[: headers[0][0]].strip():
+                raise Unsupported("putexcel: unexpected text before first cell")
+            specs = []
+            for k, (_start, ref, expr_start) in enumerate(headers):
+                expr_end = headers[k + 1][0] if k + 1 < len(headers) else len(body)
+                expr_text = body[expr_start:expr_end].strip()
+                if not expr_text:
+                    raise Unsupported(f"putexcel {ref}: missing expression")
+                specs.append((ref, self._putexcel_value_py(expr_text)))
+            return specs, None
+        if toks:
+            parsed = self._putexcel_cellref(toks, 0)
+            if parsed and parsed[1] == len(toks) - 1:
+                return [], parsed[0]
+        raise Unsupported("putexcel expects `set filename` or `A1 = expression`")
+
+    def _putexcel_nformat(self, arg) -> str:
+        if arg is True:
+            raise Unsupported("putexcel nformat() needs an argument")
+        raw = str(arg).strip()
+        if not raw:
+            raise Unsupported("putexcel nformat() needs an argument")
+        if "__S" in raw:
+            raise Unsupported("putexcel dynamic nformat() macro is not supported")
+        toks = lex_statement(raw)
+        if len(toks) == 1 and toks[0].type == "STRING":
+            content = self._decode_stata_string(toks[0].value)
+            if "__S" in content:
+                raise Unsupported("putexcel dynamic nformat() macro is not supported")
+            return content
+        if " " in raw or any(t.type == "STRING" for t in toks):
+            raise Unsupported(f"putexcel nformat({raw}) is not supported")
+        key = raw.lower()
+        if key in _PUTEXCEL_NFORMATS:
+            return _PUTEXCEL_NFORMATS[key]
+        if re.search(r"[0#?%.,;@]", raw) and re.fullmatch(r"[\w#?%.,;@\-\[\]$()\\]+", raw):
+            return raw
+        raise Unsupported(f"putexcel nformat({raw}) is not supported")
+
+    def _putexcel_fmt(self, options: dict) -> dict:
+        allowed = {
+            "nformat", "bold", "nobold", "italic", "noitalic", "underline", "nounderline",
+            "strikeout", "nostrikeout", "txtwrap", "notxtwrap", "left", "hcenter", "right",
+            "top", "vcenter", "bottom", "merge",
+        }
+        self._check_options(options, allowed)
+        flags = {
+            "bold", "nobold", "italic", "noitalic", "underline", "nounderline",
+            "strikeout", "nostrikeout", "txtwrap", "notxtwrap",
+            "left", "hcenter", "right", "top", "vcenter", "bottom", "merge",
+        }
+        for name, val in options.items():
+            if name in flags and val is not True:
+                raise Unsupported(f"putexcel option {name} takes no argument")
+        for a, b in (
+            ("bold", "nobold"), ("italic", "noitalic"), ("underline", "nounderline"),
+            ("strikeout", "nostrikeout"), ("txtwrap", "notxtwrap"),
+        ):
+            if a in options and b in options:
+                raise Unsupported(f"putexcel options {a} and {b} conflict")
+        if sum(k in options for k in ("left", "hcenter", "right")) > 1:
+            raise Unsupported("putexcel horizontal alignment options conflict")
+        if sum(k in options for k in ("top", "vcenter", "bottom")) > 1:
+            raise Unsupported("putexcel vertical alignment options conflict")
+        fmt: dict = {}
+        if "nformat" in options:
+            fmt["nformat"] = self._putexcel_nformat(options["nformat"])
+        if "bold" in options:
+            fmt["bold"] = True
+        if "nobold" in options:
+            fmt["bold"] = False
+        if "italic" in options:
+            fmt["italic"] = True
+        if "noitalic" in options:
+            fmt["italic"] = False
+        if "underline" in options:
+            fmt["underline"] = "single"
+        if "nounderline" in options:
+            fmt["underline"] = None
+        if "strikeout" in options:
+            fmt["strike"] = True
+        if "nostrikeout" in options:
+            fmt["strike"] = False
+        if "txtwrap" in options:
+            fmt["wrap_text"] = True
+        if "notxtwrap" in options:
+            fmt["wrap_text"] = False
+        for opt, val in (("left", "left"), ("hcenter", "center"), ("right", "right")):
+            if opt in options:
+                fmt["horizontal"] = val
+        for opt, val in (("top", "top"), ("vcenter", "center"), ("bottom", "bottom")):
+            if opt in options:
+                fmt["vertical"] = val
+        if "merge" in options:
+            fmt["merge"] = True
+        return fmt
+
+    def _putexcel_set(self, body: str, options: dict):
+        self._check_options(options, {"sheet", "modify", "replace"})
+        if "modify" in options and "replace" in options:
+            raise Unsupported("putexcel set: modify and replace are mutually exclusive")
+        btoks = lex_statement(body)
+        if not btoks or btoks[0].value.lower() != "set":
+            raise Unsupported("putexcel set expects a filename")
+        filepart = body[btoks[0].end:].strip()
+        if not filepart:
+            raise Unsupported("putexcel set needs a filename")
+        static_path = self._static_path_str(filepart)
+        if static_path and static_path.lower().endswith(".xls"):
+            raise Unsupported("putexcel .xls files are not supported (use .xlsx)")
+        path_py = self._path_py(filepart)
+        sheet_py = None
+        sheet_replace = False
+        if "sheet" in options:
+            arg = options["sheet"]
+            if arg is True:
+                raise Unsupported("putexcel sheet() needs a sheet name")
+            arg_s = str(arg)
+            if "__S" in arg_s:
+                raise Unsupported("putexcel dynamic sheet() macro is not supported")
+            parts = [p for p in self._comma_segments(arg_s) if p]
+            if not parts:
+                raise Unsupported("putexcel sheet() needs a sheet name")
+            name_raw = parts[0]
+            name_toks = lex_statement(name_raw)
+            if len(name_toks) == 1 and name_toks[0].type == "STRING":
+                sheet_py = self._string_py(name_toks[0].value)
+            elif len(name_toks) == 1 and name_toks[0].type == "NAME" and "__S" not in name_raw:
+                sheet_py = repr(name_raw)
+            else:
+                raise Unsupported("putexcel sheet() requires a literal sheet name")
+            for extra in parts[1:]:
+                if extra.lower() == "replace":
+                    sheet_replace = True
+                else:
+                    raise Unsupported(f"putexcel sheet() argument {extra!r} is not supported")
+        return [
+            f"_putexcel_set({path_py}, sheet={sheet_py}, modify={'modify' in options!r}, "
+            f"replace={'replace' in options!r}, sheet_replace={sheet_replace!r})"
+        ]
+
+    def cmd_putexcel(self, text, toks, stmt):
+        body, options = self._body_and_options(text, toks)
+        if not body.strip():
+            raise Unsupported("putexcel requires a subcommand or cell specification")
+        btoks = lex_statement(body)
+        first = btoks[0].value.lower()
+        if first == "set":
+            return self._putexcel_set(body, options)
+        if first in ("using", "save", "describe", "clear", "close"):
+            raise Unsupported(f"putexcel {first} is not supported")
+        fmt = self._putexcel_fmt(options)
+        assignments, fmt_only = self._putexcel_parse_specs(body)
+        if fmt_only is not None:
+            if not fmt:
+                raise Unsupported("putexcel format-only command needs a format option")
+            if fmt.get("merge") and ":" not in fmt_only:
+                raise Unsupported("putexcel merge requires a cell range")
+            return [f"_putexcel_format({fmt_only!r}, fmt={fmt!r})"]
+        if not assignments:
+            raise Unsupported("putexcel expects `A1 = expression` or a format-only cell range")
+        if fmt.get("merge"):
+            for ref, _ in assignments:
+                if ":" not in ref:
+                    raise Unsupported("putexcel merge requires a cell range for every output cell")
+        specs_src = ", ".join(f"({ref!r}, ({py}))" for ref, py in assignments)
+        if fmt:
+            return [f"_putexcel_write([{specs_src}], fmt={fmt!r})"]
+        return [f"_putexcel_write([{specs_src}])"]
+
+    # -- putdocx / putpdf ------------------------------------------------------
+
+    def _put_run_fmt(self, cmd: str, options: dict) -> dict:
+        self._check_options(options, {"bold", "italic", "underline"})
+        fmt = {}
+        for name, val in options.items():
+            if val is not True:
+                raise Unsupported(f"{cmd} option {name} takes no argument")
+            fmt[name] = True
+        return fmt
+
+    def _put_paren_content(self, cmd: str, text: str) -> str:
+        s = text.strip()
+        toks = lex_statement(s)
+        if (
+            len(toks) < 3
+            or toks[0].type != "LPAR"
+            or toks[0].depth != 0
+            or toks[-1].type != "RPAR"
+            or toks[-1].depth != 0
+            or toks[0].start != 0
+            or toks[-1].end != len(s)
+        ):
+            raise Unsupported(f"{cmd} expects a single parenthesized (...) content")
+        for t in toks[1:-1]:
+            if t.depth == 0 and t.type in ("LPAR", "RPAR"):
+                raise Unsupported(f"{cmd} expects a single parenthesized (...) content")
+        inner = s[toks[0].end : toks[-1].start].strip()
+        if not inner:
+            raise Unsupported(f"{cmd}: empty (...) content")
+        return inner
+
+    def _put_table_cmd(self, cmd: str, rprefix: str, rest: str, options: dict) -> list[str]:
+        if not rest:
+            raise Unsupported(f"{cmd} table needs a table specification")
+        toks = lex_statement(rest)
+        eq_idx = self._find_top(toks, "=", 0)
+        if eq_idx is None:
+            raise Unsupported(f"{cmd} table expects `name = (rows, cols)` or `name(i,j) = (contents)`")
+        lhs = rest[: toks[eq_idx].start].strip()
+        rhs = rest[toks[eq_idx].end :].strip()
+        mcell = re.fullmatch(r"([A-Za-z_][A-Za-z0-9_]*)\s*\(\s*(\d+)\s*,\s*(\d+)\s*\)", lhs)
+        if mcell:
+            fmt = self._put_run_fmt(cmd, options)
+            name = mcell.group(1)
+            row, col = int(mcell.group(2)), int(mcell.group(3))
+            if row < 1 or col < 1:
+                raise Unsupported(f"{cmd} table cell indices start at 1")
+            inner = self._put_paren_content(cmd, rhs)
+            expr = self._expr(inner)
+            return [f"{rprefix}_table_cell({name!r}, {row}, {col}, ({expr}), fmt={fmt!r})"]
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", lhs):
+            raise Unsupported(f"{cmd} table has an unsupported table name")
+        if options:
+            raise Unsupported(f"{cmd} table creation options are not supported")
+        inner = self._put_paren_content(cmd, rhs)
+        parts = self._comma_segments(inner)
+        if len(parts) != 2:
+            raise Unsupported(f"{cmd} table dimensions must be (rows, cols)")
+        dims = []
+        for part in parts:
+            if not re.fullmatch(r"\d+", part.strip()) or int(part) < 1:
+                raise Unsupported(f"{cmd} table dimensions must be positive integer literals")
+            dims.append(int(part))
+        return [f"{rprefix}_table({lhs!r}, {dims[0]}, {dims[1]})"]
+
+    def _put_office_cmd(self, cmd: str, rprefix: str, ext: str, text, toks, stmt):
+        body, options = self._body_and_options(text, toks)
+        if not body.strip():
+            raise Unsupported(f"{cmd} requires a subcommand")
+        btoks = lex_statement(body)
+        if btoks[0].type != "NAME":
+            raise Unsupported(f"{cmd} requires a subcommand")
+        sub = btoks[0].value.lower()
+        rest = body[btoks[0].end :].strip()
+        if sub == "clear":
+            if rest or options:
+                raise Unsupported(f"{cmd} clear takes no arguments")
+            return [f"{rprefix}_clear()"]
+        if sub == "begin":
+            if rest or options:
+                raise Unsupported(f"{cmd} begin options are not supported")
+            return [f"{rprefix}_begin()"]
+        if sub == "paragraph":
+            if rest or options:
+                raise Unsupported(f"{cmd} paragraph options are not supported")
+            return [f"{rprefix}_paragraph()"]
+        if sub == "text":
+            fmt = self._put_run_fmt(cmd, options)
+            inner = self._put_paren_content(cmd, rest)
+            return [f"{rprefix}_text(({self._expr(inner)}), fmt={fmt!r})"]
+        if sub == "table":
+            return self._put_table_cmd(cmd, rprefix, rest, options)
+        if sub == "save":
+            self._check_options(options, {"replace"})
+            if "replace" in options and options["replace"] is not True:
+                raise Unsupported(f"{cmd} save replace takes no argument")
+            if not rest:
+                raise Unsupported(f"{cmd} save needs a filename")
+            static = self._static_path_str(rest)
+            if static is not None:
+                sext = Path(static).suffix.lower()
+                if sext not in ("", ext):
+                    raise Unsupported(f"{cmd} save {sext} is not supported ({ext} only)")
+            path_py = self._path_py(rest)
+            return [f"{rprefix}_save({path_py}, replace={'replace' in options!r})"]
+        raise Unsupported(f"{cmd} {sub} is not supported")
+
+    def cmd_putdocx(self, text, toks, stmt):
+        return self._put_office_cmd("putdocx", "_putdocx", ".docx", text, toks, stmt)
+
+    def cmd_putpdf(self, text, toks, stmt):
+        return self._put_office_cmd("putpdf", "_putpdf", ".pdf", text, toks, stmt)
 
     def cmd_cd(self, text, toks, stmt):
         body, options = self._body_and_options(text, toks)
@@ -2048,6 +2625,179 @@ class Translator:
             self._require_plain_var(target)
             lines.append(f"_gen_assign({target!r}, _stringify(df[{v!r}]))")
         return lines
+
+    def _parse_stata_number(self, text: str):
+        s = text.strip()
+        if not NUM_TOKEN_RE.fullmatch(s):
+            raise Unsupported(f"expected a number, got {text!r}")
+        fv = float(s)
+        return int(fv) if fv.is_integer() else fv
+
+    def _stata_numlist(self, text: str) -> list:
+        raw = text.strip()
+        if not raw:
+            raise Unsupported("empty numlist")
+        items = [it for it in re.split(r"[\s,]+", raw) if it]
+        vals = []
+        for item in items:
+            if "/" in item:
+                if item.count("/") != 1:
+                    raise Unsupported(f"numlist element {item!r} is not supported")
+                lo_s, hi_s = item.split("/", 1)
+                lo = float(self._parse_stata_number(lo_s))
+                hi = float(self._parse_stata_number(hi_s))
+                if hi < lo:
+                    raise Unsupported(f"numlist range {item!r} is descending")
+                start = lo
+                guard = 0
+                while start <= hi + 1e-9:
+                    sv = round(start, 10)
+                    vals.append(int(sv) if sv == int(sv) else sv)
+                    start += 1.0
+                    guard += 1
+                    if guard > 10000:
+                        raise Unsupported("numlist range is too large")
+            elif NUM_TOKEN_RE.fullmatch(item):
+                vals.append(self._parse_stata_number(item))
+            else:
+                raise Unsupported(f"numlist element {item!r} is not supported")
+        return vals
+
+    def _parse_var_segment(self, segment, cmd, allow_all=False):
+        items = self._var_tokens(segment)
+        if not items:
+            raise Unsupported(f"{cmd} needs a varlist")
+        if allow_all and "_all" in items:
+            if len(items) != 1:
+                raise Unsupported(f"{cmd}: _all cannot be combined with other variables")
+            return None
+        for v in items:
+            self._require_plain_var(v)
+        return items
+
+    def cmd_mvdecode(self, text, toks, stmt):
+        body, options = self._body_and_options(text, toks)
+        qual = self._split_qualifiers(body)
+        if qual["weight"] is not None:
+            raise Unsupported("mvdecode does not allow weights")
+        self._check_options(options, {"mv"})
+        if "mv" not in options or options["mv"] is True:
+            raise Unsupported("mvdecode needs mv()")
+        values = []
+        for part in str(options["mv"]).split("\\"):
+            part = part.strip()
+            if not part:
+                raise Unsupported("empty mvdecode rule")
+            if "=" in part:
+                lhs, rhs = part.split("=", 1)
+                mvc = rhs.strip()
+                if mvc == ".":
+                    pass
+                elif re.fullmatch(r"\.[a-z]", mvc):
+                    raise Unsupported("extended missing values .a-.z are not supported")
+                else:
+                    raise Unsupported(f"unsupported mvdecode missing code {mvc!r}")
+            else:
+                lhs = part
+            values.extend(self._stata_numlist(lhs))
+        vars_ = self._parse_var_segment(qual["main"], "mvdecode", allow_all=True)
+        mask = self._mask_code(qual)
+        return [f"df = _mvdecode_stata(df, {vars_!r}, {values!r}, mask={mask})"]
+
+    def cmd_mvencode(self, text, toks, stmt):
+        body, options = self._body_and_options(text, toks)
+        qual = self._split_qualifiers(body)
+        if qual["weight"] is not None:
+            raise Unsupported("mvencode does not allow weights")
+        self._check_options(options, {"mv", "override"})
+        if "mv" not in options or options["mv"] is True:
+            raise Unsupported("mvencode needs mv()")
+        if "override" in options and options["override"] is not True:
+            raise Unsupported("mvencode override takes no argument")
+        parts = [p.strip() for p in str(options["mv"]).split("\\")]
+        if any(not p for p in parts):
+            raise Unsupported("empty mvencode rule")
+        if len(parts) > 1:
+            raise Unsupported("mvencode supports a single mv(#) or mv(.=#) rule")
+        part = parts[0]
+        if "=" in part:
+            lhs, rhs = part.split("=", 1)
+            lhs = lhs.strip()
+            if lhs == "else":
+                raise Unsupported("mvencode else= is not supported")
+            if re.fullmatch(r"\.[a-z]", lhs):
+                raise Unsupported("extended missing values .a-.z are not supported")
+            if lhs != ".":
+                raise Unsupported(f"unsupported mvencode missing code {lhs!r}")
+            target = self._parse_stata_number(rhs)
+        else:
+            target = self._parse_stata_number(part)
+        vars_ = self._parse_var_segment(qual["main"], "mvencode", allow_all=True)
+        mask = self._mask_code(qual)
+        override = "override" in options
+        return [f"df = _mvencode_stata(df, {vars_!r}, {target!r}, override={override!r}, mask={mask})"]
+
+    def cmd_contract(self, text, toks, stmt):
+        body, options = self._body_and_options(text, toks)
+        qual = self._split_qualifiers(body)
+        if qual["weight"] is not None:
+            raise Unsupported("contract weights are not supported")
+        self._check_options(options, {"freq", "nomiss", "zero"})
+        freq_name = "_freq"
+        if "freq" in options:
+            if options["freq"] is True:
+                raise Unsupported("contract freq() needs a variable name")
+            freq_name = self._require_plain_var(self._opt_string(options["freq"]))
+        vars_ = self._parse_var_segment(qual["main"], "contract", allow_all=True)
+        if vars_ is not None and freq_name in vars_:
+            raise Unsupported("contract freq() conflicts with varlist")
+        mask = self._mask_code(qual)
+        return [
+            f"df = _contract(df, {vars_!r}, {freq_name!r}, nomiss={'nomiss' in options!r}, "
+            f"zero={'zero' in options!r}, mask={mask})"
+        ]
+
+    def cmd_fillin(self, text, toks, stmt):
+        body, options = self._body_and_options(text, toks)
+        self._check_options(options, set())
+        qual = self._split_qualifiers(body)
+        if qual["if"] is not None or qual["in"] is not None or qual["weight"] is not None:
+            raise Unsupported("fillin does not support if/in qualifiers or weights")
+        vars_ = self._parse_var_segment(qual["main"], "fillin")
+        if "_fillin" in vars_:
+            raise Unsupported("fillin cannot use _fillin in varlist")
+        return [f"df = _fillin_stata(df, {vars_!r})"]
+
+    def cmd_joinby(self, text, toks, stmt):
+        body, options = self._body_and_options(text, toks)
+        if options:
+            name = next(iter(options))
+            raise Unsupported(f"joinby option {name}() is not supported")
+        btoks = lex_statement(body)
+        using_idx = None
+        for i, t in enumerate(btoks):
+            if t.depth == 0 and t.type == "NAME" and t.value == "using":
+                using_idx = i
+                break
+        if using_idx is None:
+            raise Unsupported("joinby needs using")
+        for t in btoks[:using_idx]:
+            if t.depth == 0 and t.type == "NAME" and t.value in ("if", "in"):
+                raise Unsupported("joinby if/in qualifiers are not supported")
+        varpart = body[: btoks[using_idx].start].strip()
+        filepart = body[btoks[using_idx].end :].strip()
+        if not filepart:
+            raise Unsupported("joinby needs a filename")
+        keys = None
+        if varpart:
+            keys = [self._require_plain_var(v) for v in self._var_tokens(varpart)]
+            if not keys:
+                raise Unsupported("joinby has an empty varlist")
+        path_py = self._path_py(filepart)
+        return [
+            f"_right = pd.read_stata(_stata_path({path_py}), convert_categoricals=False)",
+            f"df = _joinby_stata(df, _right, {keys!r})",
+        ]
 
     def cmd_merge(self, text, toks, stmt):
         body, options = self._body_and_options(text, toks)
@@ -3056,7 +3806,7 @@ class Translator:
         elif fe_mode == "xtfe":
             allowed |= {"fe", "re", "i", "t", "rhos", "theta"}
         elif fe_mode == "xtlogit":
-            allowed |= {"fe", "re", "pa", "i", "t"}
+            allowed |= {"fe", "re", "pa", "i", "t", "intmethod", "intpoints"}
         if family in ("logit", "probit", "poisson", "nbreg", "xtlogit"):
             allowed |= ml_ignore
         if family in ("logit", "probit", "poisson", "nbreg"):
@@ -3137,10 +3887,10 @@ class Translator:
             else:
                 xtre = True
         elif fe_mode == "xtlogit":
-            if "re" in options or "pa" in options:
-                raise Unsupported("xtlogit, re and pa are not supported (only fe)")
-            if "fe" not in options:
-                raise Unsupported("xtlogit without the fe option (random-effects default) is not supported")
+            if "pa" in options:
+                raise Unsupported("xtlogit, pa is not supported")
+            if "fe" in options and "re" in options:
+                raise Unsupported("xtlogit, fe and re cannot be combined")
             if "i" in options:
                 iv = self._var_tokens(str(options["i"]))
                 if len(iv) != 1:
@@ -3150,7 +3900,10 @@ class Translator:
                 panel_var = self.panel_var
             else:
                 raise Unsupported("xtlogit needs xtset or i(panelvar)")
-            fe_vars = [panel_var]
+            if "fe" in options:
+                fe_vars = [panel_var]
+            else:
+                fe_vars = []
         if "offset" in options:
             if family not in ("logit", "probit", "poisson", "nbreg"):
                 raise Unsupported("offset() only supported for logit/probit/poisson/nbreg")
@@ -3212,16 +3965,42 @@ class Translator:
             return wnotes + [f"_last = {re_call}", "_print_est(_last)"]
         if family == "xtlogit":
             if wpy:
-                raise Unsupported("weighted xtlogit, fe is not supported")
+                raise Unsupported("weighted xtlogit is not supported")
             if vce != "unadjusted":
-                raise Unsupported("xtlogit, fe with vce() options is not supported (conventional only)")
-            fe_kwargs = [f"level={level!r}"]
+                raise Unsupported("xtlogit with vce() options is not supported (conventional only)")
+            if "fe" in options:
+                if "intmethod" in options or "intpoints" in options:
+                    raise Unsupported("xtlogit intmethod()/intpoints() are only supported with random effects")
+                fe_kwargs = [f"level={level!r}"]
+                if or_flag:
+                    fe_kwargs.append("or_display=True")
+                if mask:
+                    fe_kwargs.append(f"sample_mask=({mask})")
+                fe_call = f"_fit_xtlogit_fe({depvar!r}, {specs!r}, {panel_var!r}, " + ", ".join(fe_kwargs) + ")"
+                return wnotes + [f"_last = {fe_call}", "_print_est(_last)"]
+            intpoints = 12
+            if "intpoints" in options:
+                ipv = str(options["intpoints"]).strip()
+                if not re.fullmatch(r"\d+", ipv):
+                    raise Unsupported("xtlogit intpoints() must be an integer")
+                intpoints = int(ipv)
+            intmethod = "mvaghermite"
+            if "intmethod" in options:
+                intmethod = str(options["intmethod"]).strip().lower()
+                if intmethod not in ("mvaghermite", "ghermite"):
+                    raise Unsupported("xtlogit intmethod() must be mvaghermite or ghermite")
+            re_kwargs = [
+                f"level={level!r}",
+                f"add_const={add_const}",
+                f"intpoints={intpoints}",
+                f"intmethod={intmethod!r}",
+            ]
             if or_flag:
-                fe_kwargs.append("or_display=True")
+                re_kwargs.append("or_display=True")
             if mask:
-                fe_kwargs.append(f"sample_mask=({mask})")
-            fe_call = f"_fit_xtlogit_fe({depvar!r}, {specs!r}, {panel_var!r}, " + ", ".join(fe_kwargs) + ")"
-            return wnotes + [f"_last = {fe_call}", "_print_est(_last)"]
+                re_kwargs.append(f"sample_mask=({mask})")
+            re_call = f"_fit_xtlogit_re({depvar!r}, {specs!r}, {panel_var!r}, " + ", ".join(re_kwargs) + ")"
+            return wnotes + [f"_last = {re_call}", "_print_est(_last)"]
         call = f"_fit_model({depvar!r}, {specs!r}, family={family!r}, " + ", ".join(kwargs) + ")"
         return wnotes + [f"_last = {call}", "_print_est(_last)"]
 
@@ -3362,9 +4141,13 @@ class Translator:
             fam_toks = self._var_tokens(str(options.get("family", "gaussian")))
             if not fam_toks:
                 raise Unsupported("glm family() needs a name")
-            fam_map = {"binomial": "binomial", "b": "binomial", "bin": "binomial", "poisson": "poisson", "p": "poisson", "pois": "poisson"}
+            fam_map = {
+                "binomial": "binomial", "b": "binomial", "bin": "binomial",
+                "poisson": "poisson", "p": "poisson", "pois": "poisson",
+                "gaussian": "gaussian", "normal": "gaussian", "gauss": "gaussian",
+            }
             if fam_toks[0].lower() not in fam_map:
-                raise Unsupported(f"glm family({fam_toks[0]}) is not supported (binomial/poisson only)")
+                raise Unsupported(f"glm family({fam_toks[0]}) is not supported (binomial/poisson/gaussian only)")
             glm_family = fam_map[fam_toks[0].lower()]
             denom_var = None
             if len(fam_toks) == 2:
@@ -3373,7 +4156,12 @@ class Translator:
                 denom_var = self._require_plain_var(fam_toks[1])
             elif len(fam_toks) > 2:
                 raise Unsupported("glm family() takes at most a family and a denominator variable")
-            glm_link = "logit" if glm_family == "binomial" else "log"
+            if glm_family == "binomial":
+                glm_link = "logit"
+            elif glm_family == "gaussian":
+                glm_link = "identity"
+            else:
+                glm_link = "log"
             power = 1.0
             if "link" in options:
                 link_toks = self._var_tokens(str(options["link"]))
@@ -3395,10 +4183,16 @@ class Translator:
                     glm_link = link_map[lname]
                 else:
                     raise Unsupported(f"glm link({link_toks[0]}) is not supported")
+            if glm_family == "gaussian" and glm_link != "identity":
+                raise Unsupported("glm family(gaussian) only supports link(identity) in this subset")
         qual = self._split_qualifiers(body)
         wtype, wpy, wnotes = self._weight_code(qual["weight"]) if qual["weight"] else (None, None, [])
         if wtype == "iweight":
             raise Unsupported("glm does not support iweights")
+        if glm_family == "gaussian" and qual["weight"]:
+            raise Unsupported("glm family(gaussian) with weights is not supported")
+        if glm_family == "gaussian" and ("offset" in options or "exposure" in options):
+            raise Unsupported("glm family(gaussian) offset()/exposure() is not supported")
         terms = self._var_tokens(qual["main"]) if qual["main"] else []
         if len(terms) < 2:
             raise Unsupported("glm needs a dependent variable and at least one regressor")
@@ -3606,7 +4400,7 @@ class Translator:
                 raise Unsupported("predict outcome() must be a literal category number")
             kind = "pr"
         if self._last_family == "xtlogit" and kind in ("pr", "mu", "residuals"):
-            raise Unsupported("predict, pr/mu/residuals after xtlogit, fe is not supported (only xb/default)")
+            raise Unsupported("predict, pr/mu/residuals after xtlogit is not supported (only xb/default)")
         mask = self._mask_code(qual)
         oc_arg = f", outcome={outcome}" if outcome else ""
         code = f"_predict(_last, kind={kind!r}{oc_arg})"
@@ -3655,7 +4449,7 @@ class Translator:
         if self._last_family == "mlogit":
             raise Unsupported("margins after mlogit is not supported")
         if self._last_family == "xtlogit":
-            raise Unsupported("margins after xtlogit, fe is not supported")
+            raise Unsupported("margins after xtlogit is not supported")
         body, options = self._body_and_options(text, toks)
         self._check_options(options, {"dydx", "at", "post", "predict", "over", "subpop", "vce", "nose", "mcompare", "atmeans"})
         if "post" in options or "predict" in options:
@@ -3820,11 +4614,27 @@ class Translator:
         if "dydx" in options:
             if tokens:
                 raise Unsupported("margins with both a variable and dydx() is not supported")
-            dv = self._var_tokens(str(options["dydx"]))
-            if len(dv) != 1:
-                raise Unsupported("margins dydx() with multiple variables is not supported")
-            self._require_plain_var(dv[0])
-            blocks = [{"kind": "dydx", "var": dv[0], "fixed": None}]
+            dydx_text = str(options["dydx"]).strip()
+            if "#" in dydx_text:
+                raise Unsupported("margins dydx() interactions are not supported")
+            if dydx_text.lower() in ("*", "all"):
+                dv = _spec_var_names()
+            else:
+                dv = self._var_tokens(dydx_text)
+            if not dv:
+                raise Unsupported("margins dydx() needs at least one variable")
+            blocks = []
+            for tok in dv:
+                p = tok.strip()
+                if "#" in p:
+                    raise Unsupported("margins dydx() interactions are not supported")
+                if p.startswith("c."):
+                    raise Unsupported("margins dydx() with c. prefix is not supported")
+                mm = re.fullmatch(r"(?:i\.|ib\d+\.)?([A-Za-z_][A-Za-z0-9_]*)", p)
+                if not mm:
+                    raise Unsupported(f"margins dydx() term {tok!r} is not supported")
+                var = self._require_plain_var(mm.group(1))
+                blocks.append({"kind": "dydx", "var": var, "fixed": None})
         else:
             for tok in tokens:
                 blocks.extend(self._margins_token_blocks(tok))
@@ -4511,13 +5321,22 @@ class Translator:
 
     def cmd_estpost(self, text, toks, stmt):
         body, options = self._body_and_options(text, toks)
-        self._check_options(options, {"stat", "stats", "c", "by", "fast", "nose", "level"})
+        self._check_options(
+            options,
+            {"stat", "stats", "statistics", "c", "columns", "by", "fast", "nose"},
+        )
         if "by" in options or "fast" in options or "nose" in options:
             raise Unsupported("estpost tabstat by()/fast/nose are not supported")
-        cval = str(options.get("c", "stat")).strip().lower()
-        if cval not in ("stat", "col"):
+        ckey = next((k for k in ("c", "columns") if k in options), None)
+        if ckey is None:
+            raise Unsupported("estpost tabstat requires c(stat) (Stata's default c(variables) is not supported)")
+        cval = str(options[ckey]).strip().lower()
+        if cval not in ("stat", "statistics"):
             raise Unsupported("estpost tabstat c() other than c(stat) is not supported")
-        stats_raw = options.get("stat", options.get("stats", "mean sd count min max"))
+        stats_raw = next(
+            (options[k] for k in ("statistics", "stats", "stat") if k in options),
+            "mean",
+        )
         stats = [s.strip() for s in re.split(r"[\s,]+", str(stats_raw).strip()) if s.strip()]
         allowed_stats = {"mean", "sd", "count", "min", "max", "sum", "median"}
         bad = [s for s in stats if s not in allowed_stats]
@@ -4558,6 +5377,7 @@ class Translator:
             raise Unsupported("estadd needs a plain name")
         name = btoks[1].value
         rest = body[btoks[1].end :].strip()
+        target = None
         if kind == "local":
             rtoks = lex_statement(rest)
             if len(rtoks) == 3 and rtoks[0].type == "STRING" and rtoks[1].value == ":" and rtoks[2].type == "NAME":
@@ -4565,11 +5385,67 @@ class Translator:
             if len(rtoks) == 1 and rtoks[0].type == "STRING":
                 return [f"_est_add_local({name!r}, {self._string_py(rest)})"]
             raise Unsupported("estadd local needs a single quoted string")
-        # scalar: NAME = expr  (or NAME expr)
+        # scalar: NAME = expr  (or NAME expr), optionally ": estname"
+        rtoks = lex_statement(rest)
+        colon = next((t for t in rtoks if t.depth == 0 and t.value == ":"), None)
+        if colon is not None:
+            tpart = rest[colon.end :].strip()
+            ttoks = lex_statement(tpart)
+            if len(ttoks) != 1 or ttoks[0].type != "NAME":
+                raise Unsupported("estadd scalar target must be a single stored estimate name")
+            target = ttoks[0].value
+            rest = rest[: colon.start].strip()
         expr_text = rest[1:].strip() if rest.startswith("=") else rest
         if not expr_text:
             raise Unsupported("estadd scalar needs an expression")
-        return [f"_est_add_scalar({name!r}, ({self._expr(expr_text)}))"]
+        if target is None:
+            return [f"_est_add_scalar({name!r}, ({self._expr(expr_text)}))"]
+        return [f"_est_add_scalar({name!r}, ({self._expr(expr_text)}), {target!r})"]
+
+    def cmd_estat(self, text, toks, stmt):
+        body, options = self._body_and_options(text, toks)
+        words = body.strip().split(None, 1)
+        if not words:
+            raise Unsupported("estat requires a subcommand")
+        sub = words[0].lower()
+        rest = words[1].strip() if len(words) > 1 else ""
+        if sub == "vif":
+            if rest:
+                raise Unsupported("estat vif takes no arguments")
+            self._check_options(options, set())
+            return ["_estat_vif(_last)"]
+        if sub == "ic":
+            if rest:
+                raise Unsupported("estat ic takes no arguments")
+            self._check_options(options, {"aiccorrected", "aicconsistent", "all", "n", "df"})
+            if sum(k in options for k in ("aiccorrected", "aicconsistent", "all")) > 1:
+                raise Unsupported("estat ic: only one of aiccorrected, aicconsistent, or all is allowed")
+            n_opt = None
+            if "n" in options:
+                try:
+                    n_opt = float(str(options["n"]).strip())
+                except Exception:
+                    raise Unsupported("estat ic n() needs a number")
+                if not n_opt > 0:
+                    raise Unsupported("estat ic n() must be positive")
+            df_opt = None
+            if "df" in options:
+                try:
+                    df_opt = float(str(options["df"]).strip())
+                except Exception:
+                    raise Unsupported("estat ic df() needs a number")
+                if not df_opt > 0:
+                    raise Unsupported("estat ic df() must be positive")
+            if "all" in options:
+                mode = "all"
+            elif "aiccorrected" in options:
+                mode = "aiccorrected"
+            elif "aicconsistent" in options:
+                mode = "aicconsistent"
+            else:
+                mode = None
+            return [f"_estat_ic(_last, n={n_opt!r}, df={df_opt!r}, mode={mode!r})"]
+        raise Unsupported(f"estat {sub} is not supported")
 
     # -- do / run inclusion ---------------------------------------------------------
 
