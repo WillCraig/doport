@@ -128,3 +128,88 @@ def test_dynamic_input_stays_unverified(run):
     )
     _, _, res = run(src)
     assert res.unverified_count >= 1
+
+
+def test_list_uniq_dups_sort(run):
+    src = (
+        'local A "b a c a b"\n'
+        "local u : list uniq A\n"
+        "local d : list dups A\n"
+        "local s : list sort A\n"
+        "local r : list rsort A\n"
+        'display "u=`u\' d=`d\' s=`s\' r=`r\'"\n'
+    )
+    _, out, res = run(src)
+    assert res.unverified_count == 0
+    assert "u=b a c d=a b s=a a b b c r=c b b a a" in out
+
+
+def test_list_sizeof_and_posof(run):
+    src = (
+        'local A "x y z y"\n'
+        "local n : list sizeof A\n"
+        'local p : list posof "y" in A\n'
+        'local q : list posof "nope" in A\n'
+        'display "n=`n\' p=`p\' q=`q\'"\n'
+    )
+    _, out, res = run(src)
+    assert res.unverified_count == 0
+    assert "n=4 p=2 q=0" in out
+
+
+def test_list_set_operations(run):
+    src = (
+        'local A "a b c b"\n'
+        'local B "b b d"\n'
+        "local u : list A | B\n"
+        "local i : list A & B\n"
+        "local d : list A - B\n"
+        "local e : list A == B\n"
+        "local v : list A === B\n"
+        "local m : list B in A\n"
+        'display "u=`u\' i=`i\' d=`d\' e=`e\' v=`v\' m=`m\'"\n'
+    )
+    _, out, res = run(src)
+    assert res.unverified_count == 0
+    assert "u=a b c b d i=b b d=a c e=0 v=0 m=0" in out
+
+
+def test_list_equality_and_membership(run):
+    src = (
+        'local A "a b c"\n'
+        'local B "b c a"\n'
+        'local C "a b"\n'
+        "local e : list A == B\n"
+        "local v : list A === B\n"
+        "local m : list C in A\n"
+        "local x : list A in C\n"
+        'display "e=`e\' v=`v\' m=`m\' x=`x\'"\n'
+    )
+    _, out, res = run(src)
+    assert res.unverified_count == 0
+    assert "e=0 v=1 m=1 x=0" in out
+
+
+def test_list_retokenize_and_clean(run):
+    # clean must adorn the element "y z" minimally: x "y z" has length 7 and
+    # two tokens (without quotes it would be length 5 and three tokens).
+    src = (
+        'local A "  a   b   c  "\n'
+        "local r : list retokenize A\n"
+        'display "[`r\']"\n'
+        'local Q "x" "y z"\n'
+        "local c : list clean Q\n"
+        "local L : strlen local c\n"
+        "local n : word count `c'\n"
+        'display "len=`L\' n=`n\'"\n'
+    )
+    _, out, res = run(src)
+    assert res.unverified_count == 0
+    assert "[a b c]" in out
+    assert "len=7 n=2" in out
+
+
+def test_list_dynamic_macro_stays_unverified(run):
+    src = "local n = _N\nlocal u : list uniq n\n"
+    _, _, res = run(src)
+    assert res.unverified_count >= 1

@@ -3438,12 +3438,13 @@ class Translator:
         return expanded
 
     @staticmethod
-    def _macro_words(text: str) -> list[str]:
-        """Stata tokenization: space separated words, quoted spans grouped.
+    def _list_tokens(text: str) -> list[tuple[str, str]]:
+        """(raw, value) pairs: space separated elements, quoted spans grouped.
 
-        Matching quotes are stripped from the token, as `tokenize` does.
+        An element keeps its adornment in `raw`; `value` is unadorned. Lists are
+        space separated with quoted elements for values containing spaces.
         """
-        words: list[str] = []
+        toks: list[tuple[str, str]] = []
         i, n = 0, len(text)
         while i < n:
             if text[i].isspace():
@@ -3452,25 +3453,33 @@ class Translator:
             if text.startswith('`"', i):
                 j = text.find('"\'', i + 2)
                 if j == -1:
-                    words.append(text[i + 2 :])
+                    toks.append((text[i:], text[i + 2 :]))
                     break
-                words.append(text[i + 2 : j])
+                toks.append((text[i : j + 2], text[i + 2 : j]))
                 i = j + 2
                 continue
             if text[i] == '"':
                 j = text.find('"', i + 1)
                 if j == -1:
-                    words.append(text[i + 1 :])
+                    toks.append((text[i:], text[i + 1 :]))
                     break
-                words.append(text[i + 1 : j])
+                toks.append((text[i : j + 1], text[i + 1 : j]))
                 i = j + 1
                 continue
             j = i
             while j < n and not text[j].isspace():
                 j += 1
-            words.append(text[i:j])
+            toks.append((text[i:j], text[i:j]))
             i = j
-        return words
+        return toks
+
+    @classmethod
+    def _macro_words(cls, text: str) -> list[str]:
+        """Stata tokenization: space separated words, quoted spans grouped.
+
+        Matching quotes are stripped from the token, as `tokenize` does.
+        """
+        return [value for _raw, value in cls._list_tokens(text)]
 
     def _static_macro_value(self, env: dict, mname: str, what: str) -> str:
         entry = env.get(mname)
@@ -3550,6 +3559,9 @@ class Translator:
         if fname == "subinstr":
             return self._ext_subinstr(name, argstr, env)
 
+        if fname == "list":
+            return self._ext_list(name, argstr, env)
+
         raise Unsupported(f"extended macro function :{fname} is not supported")
 
     def _ext_subinstr(self, name: str, argstr: str, env: dict) -> list[str]:
@@ -3613,6 +3625,140 @@ class Translator:
             cenv[count_spec[1]] = ("str", str(n))
             lines.append(f"_M[{count_spec[1]!r}] = {str(n)!r}")
         return lines
+
+    def _list_macname(self, raw: str):
+        """Parse `name`, `local(name)` or `global(name)` plus the remaining text."""
+        m = re.match(
+            r"(?:(local|global)\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)|([A-Za-z_][A-Za-z0-9_]*))\s*(.*)$",
+            raw,
+            re.I | re.S,
+        )
+        if not m:
+            raise Unsupported("list needs a macro name")
+        if m.group(1):
+            env = self.globals if m.group(1).lower() == "global" else self.locals
+            mname = m.group(2)
+        else:
+            env = self.locals
+            mname = m.group(3)
+        return env, mname, m.group(4).strip()
+
+    def _ext_list(self, name: str, argstr: str, env: dict) -> list[str]:
+        directives = {"uniq", "dups", "sort", "rsort", "retokenize", "retok", "clean", "sizeof", "posof"}
+        head = re.match(r"([A-Za-z_][A-Za-z0-9_]*)", argstr)
+        if head and head.group(1).lower() in directives:
+            directive = head.group(1).lower()
+            tail = argstr[head.end() :].strip()
+            if directive == "posof":
+                pm = re.match(r"(.*?)\s+in\s+(.+)$", tail, re.S)
+                if not pm:
+                    raise Unsupported("list posof needs '\"element\" in macname'")
+                needle = self._macro_string_arg(pm.group(1).strip())
+                oenv, oname, leftover = self._list_macname(pm.group(2))
+                if leftover:
+                    raise Unsupported("malformed list posof")
+                hay = self._list_tokens(self._static_macro_value(oenv, oname, "list"))
+                pos = next((i + 1 for i, (_raw, v) in enumerate(hay) if v == needle), 0)
+                result = str(pos)
+            else:
+                oenv, oname, leftover = self._list_macname(tail)
+                if leftover:
+                    raise Unsupported(f"malformed list {directive}")
+                target = self._list_tokens(self._static_macro_value(oenv, oname, "list"))
+                if directive == "uniq":
+                    seen: set = set()
+                    kept = []
+                    for raw, v in target:
+                        if v not in seen:
+                            seen.add(v)
+                            kept.append((raw, v))
+                    result = " ".join(raw for raw, _v in kept)
+                elif directive == "dups":
+                    seen = set()
+                    kept = []
+                    for raw, v in target:
+                        if v in seen:
+                            kept.append((raw, v))
+                        else:
+                            seen.add(v)
+                    result = " ".join(raw for raw, _v in kept)
+                elif directive == "sort":
+                    result = " ".join(raw for raw, _v in sorted(target, key=lambda t: t[1]))
+                elif directive == "rsort":
+                    result = " ".join(raw for raw, _v in sorted(target, key=lambda t: t[1], reverse=True))
+                elif directive in ("retokenize", "retok"):
+                    result = " ".join(raw for raw, _v in target)
+                elif directive == "clean":
+                    parts = []
+                    for _raw, v in target:
+                        if not re.search(r"[\s\"]", v):
+                            parts.append(v)
+                        elif '"' not in v:
+                            parts.append(f'"{v}"')
+                        else:
+                            parts.append('`"' + v + '"\'')
+                    result = " ".join(parts)
+                else:  # sizeof
+                    result = str(len(target))
+        else:
+            src_env, src_name, rest = self._list_macname(argstr)
+            elems = self._list_tokens(self._static_macro_value(src_env, src_name, "list"))
+            om = re.match(r"(===|==|\||&|-|in)\s*(.+)$", rest, re.S)
+            if not om:
+                raise Unsupported("list needs a directive or a set operation")
+            op = om.group(1)
+            oenv, oname, leftover = self._list_macname(om.group(2))
+            if leftover:
+                raise Unsupported("malformed list set operation")
+            other = self._list_tokens(self._static_macro_value(oenv, oname, "list"))
+            a_vals = [v for _raw, v in elems]
+            b_vals = [v for _raw, v in other]
+            if op == "|":
+                counts_a: dict = {}
+                for v in a_vals:
+                    counts_a[v] = counts_a.get(v, 0) + 1
+                used: dict = {}
+                extra = []
+                for raw, v in other:
+                    used[v] = used.get(v, 0) + 1
+                    if used[v] > counts_a.get(v, 0):
+                        extra.append(raw)
+                result = " ".join([raw for raw, _v in elems] + extra)
+            elif op == "&":
+                counts_b: dict = {}
+                for v in b_vals:
+                    counts_b[v] = counts_b.get(v, 0) + 1
+                used = {}
+                kept = []
+                for raw, v in elems:
+                    if used.get(v, 0) < counts_b.get(v, 0):
+                        used[v] = used.get(v, 0) + 1
+                        kept.append(raw)
+                result = " ".join(kept)
+            elif op == "-":
+                remaining = {v: b_vals.count(v) for v in set(b_vals)}
+                kept = []
+                for raw, v in elems:
+                    if remaining.get(v, 0) > 0:
+                        remaining[v] -= 1
+                    else:
+                        kept.append(raw)
+                result = " ".join(kept)
+            elif op == "==":
+                result = "1" if a_vals == b_vals else "0"
+            elif op == "===":
+                result = "1" if sorted(a_vals) == sorted(b_vals) else "0"
+            else:  # in: every element of the left list is found in the right
+                counts_b = {}
+                for v in b_vals:
+                    counts_b[v] = counts_b.get(v, 0) + 1
+                need: dict = {}
+                for v in a_vals:
+                    need[v] = need.get(v, 0) + 1
+                result = "1" if all(k <= counts_b.get(v, 0) for v, k in need.items()) else "0"
+
+        env[name] = ("str", result)
+        return [f"_M[{name!r}] = {result!r}"]
 
     def _try_fold_number(self, py: str):
         try:
