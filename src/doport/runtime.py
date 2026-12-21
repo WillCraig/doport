@@ -124,6 +124,16 @@ def _set_seed(n):
     np.random.seed(n % (2**32))
 
 
+def _macro_as_float(name):
+    v = _M.get(name, "")
+    if isinstance(v, str):
+        try:
+            return float(v)
+        except ValueError:
+            return v
+    return v
+
+
 def _fmt_num(x):
     try:
         if pd.isna(x):
