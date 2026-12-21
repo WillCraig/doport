@@ -213,3 +213,17 @@ def test_list_dynamic_macro_stays_unverified(run):
     src = "local n = _N\nlocal u : list uniq n\n"
     _, _, res = run(src)
     assert res.unverified_count >= 1
+
+
+def test_compound_quoted_string_with_embedded_quotes(run):
+    # `"x "y z" "' is one string "x "y z" " (compound quotes are delimiters,
+    # the inner simple quotes are content).
+    src = (
+        'local Q `"x "y z" "\'\n'
+        "local L : strlen local Q\n"
+        "local n : word count `Q'\n"
+        'display "L=`L\' n=`n\'"\n'
+    )
+    _, out, res = run(src)
+    assert res.unverified_count == 0
+    assert "L=8 n=2" in out
