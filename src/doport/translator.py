@@ -10,7 +10,9 @@ Design notes (see README/CONTRIBUTING for the full picture):
   time (each iteration sees concrete macro values, so ``i.`v'`` and
   ``gen `v'2`` work). Non-literal ``forvalues`` bounds fall back to a
   Python loop where the loop variable may only be used in expression
-  position.
+  position. ``while`` loops become Python loops: macros assigned in the
+  body and read by the condition (or before first written) are demoted
+  to runtime ``_M`` values so each iteration sees current values.
 * Anything not handled raises :class:`Unsupported` and the whole statement
   is emitted as an ``# UNVERIFIED`` block -- never a partial translation.
 """
@@ -159,6 +161,7 @@ class Translator:
         self.programs: dict[str, dict] = {}
         self._program_depth = 0
         self._svy_active = 0
+        self._real_loop_depth = 0
         self._known_labels: dict[str, str] = {}
         self._last_family: str | None = None
 
@@ -498,7 +501,7 @@ class Translator:
         if cmd == "if":
             return self._block_if(header, stmt)
         if cmd == "while":
-            raise Unsupported("while loops are not supported (see README roadmap)")
+            return self._block_while(stmt)
         if cmd == "program":
             name = self._register_program(header, stmt.body)
             return [f"# program define {name} (doport inlines calls to it)"]
@@ -613,13 +616,17 @@ class Translator:
             "for __loopvar in range(_fv_start, _fv_end + (1 if _fv_step > 0 else -1), _fv_step):",
         ]
         self.locals[loopvar] = ("py", "__loopvar")
-        body_lines, _ = self._stmts_raw(stmt.body)
+        self._real_loop_depth += 1
+        try:
+            body_lines, _ = self._stmts_raw(stmt.body)
+        finally:
+            self._real_loop_depth -= 1
         lines.extend(self._indent(body_lines))
         return lines
 
-    def _block_if(self, header: str, stmt: Statement) -> list[str]:
-        cond = header[2:].strip()  # after 'if'
-        # strip one layer of wrapping parens
+    @staticmethod
+    def _unwrap_cond_parens(cond: str) -> str:
+        cond = cond.strip()
         if cond.startswith("(") and cond.endswith(")"):
             depth = 0
             wraps = True
@@ -633,6 +640,10 @@ class Translator:
                         break
             if wraps:
                 cond = cond[1:-1].strip()
+        return cond
+
+    def _block_if(self, header: str, stmt: Statement) -> list[str]:
+        cond = self._unwrap_cond_parens(header[2:].strip())  # after 'if'
         cond_py = self._expr(cond)
         body_lines, _ = self._stmts_raw(stmt.body)
         lines = [f"if bool({cond_py}):"] + self._indent(body_lines)
@@ -644,6 +655,130 @@ class Translator:
                 else_lines = self._dispatch_block(els)
             lines += ["else:"] + self._indent(else_lines)
         return lines
+
+    # -- while loops ---------------------------------------------------------
+
+    _LOCAL_ASSIGN_RE = re.compile(r"^(local|loc|global|glo)\s+([A-Za-z_][A-Za-z0-9_]*)", re.IGNORECASE)
+
+    @staticmethod
+    def _macro_refs(text: str):
+        loc = set(re.findall(r"`([A-Za-z_][A-Za-z0-9_]*)'", text))
+        glo = set()
+        for a, b in re.findall(r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))", text):
+            glo.add(a or b)
+        return loc, glo
+
+    def _macro_events(self, stmts):
+        """Ordered (kind, env, name) ref/assign events over raw statements."""
+        events = []
+
+        def refs_of(text):
+            loc, glo = self._macro_refs(text or "")
+            for n in sorted(loc):
+                events.append(("ref", "local", n))
+            for n in sorted(glo):
+                events.append(("ref", "global", n))
+
+        def walk(stmt_list):
+            for s in stmt_list:
+                if s.is_block:
+                    refs_of(s.header)
+                    walk(s.body)
+                    if s.else_stmt is not None:
+                        refs_of(s.else_stmt.header)
+                        walk(s.else_stmt.body)
+                    continue
+                text = s.text.strip()
+                while True:
+                    pm = re.match(r"(qui|quietly|cap|capture|capt|noisily|surely)\s*(?::\s*|\s+)", text, re.I)
+                    if not pm:
+                        break
+                    text = text[pm.end() :].strip()
+                refs_of(s.text)
+                am = self._LOCAL_ASSIGN_RE.match(text)
+                if am:
+                    env = "global" if am.group(1).lower().startswith("glo") else "local"
+                    events.append(("assign", env, am.group(2)))
+
+        walk(stmts)
+        return events
+
+    def _loop_carried(self, body, cond_loc, cond_glo):
+        """Macros assigned in the body whose value must survive iterations:
+        referenced by the condition, or read before first written in the body
+        (which includes read-modify-write like `local i = `i' + 1`)."""
+        first_assign: dict = {}
+        first_ref: dict = {}
+        for idx, (kind, env, name) in enumerate(self._macro_events(body)):
+            key = (env, name)
+            if kind == "assign":
+                first_assign.setdefault(key, idx)
+            else:
+                first_ref.setdefault(key, idx)
+        carried = {"local": set(), "global": set()}
+        for env, cond in (("local", cond_loc), ("global", cond_glo)):
+            for (e, name), aidx in first_assign.items():
+                if e != env:
+                    continue
+                ridx = first_ref.get((e, name))
+                if name in cond or (ridx is not None and ridx < aidx):
+                    carried[env].add(name)
+        return carried["local"], carried["global"]
+
+    def _block_while(self, stmt: Statement) -> list[str]:
+        raw_header = (stmt.header or "").strip()
+        m = re.match(r"while\b", raw_header, re.IGNORECASE)
+        if not m:
+            raise Unsupported("malformed while header")
+        cond_raw = raw_header[m.end() :].strip()
+        if not cond_raw:
+            raise Unsupported("while needs a condition")
+        cond_loc, cond_glo = self._macro_refs(cond_raw)
+        carried_loc, carried_glo = self._loop_carried(stmt.body, cond_loc, cond_glo)
+        lines: list[str] = []
+        # Loop-carried macros become runtime values: the condition and body
+        # are translated once, so every use must read _M, not a literal.
+        for names, env in ((carried_loc, self.locals), (carried_glo, self.globals)):
+            for name in sorted(names):
+                entry = env.get(name)
+                if entry and entry[0] == "str" and NUM_TOKEN_RE.fullmatch(entry[1].strip()):
+                    lines.append(f"_M[{name!r}] = _macro_as_float({name!r})")
+                env[name] = ("py", f"_M.get({name!r}, '')")
+        cond = self._unwrap_cond_parens(self.expand_macros(cond_raw))
+        cond_py = self._expr(cond)
+        snap = ((self.locals, dict(self.locals)), (self.globals, dict(self.globals)))
+        self._real_loop_depth += 1
+        try:
+            body_lines, _ = self._stmts_raw(stmt.body)
+        finally:
+            self._real_loop_depth -= 1
+        if not body_lines:
+            body_lines = ["pass"]
+        lines.append(f"while bool({cond_py}):")
+        lines.extend(self._indent(body_lines))
+        # Anything the body assigns holds a runtime value after the loop
+        # (including when the loop runs zero times), never a folded literal.
+        for env, before in snap:
+            for name, entry in list(env.items()):
+                if before.get(name) == entry:
+                    continue
+                if entry[0] == "str" and entry[1].startswith("__temp"):
+                    continue
+                if entry[0] == "str" and NUM_TOKEN_RE.fullmatch(entry[1].strip()):
+                    lines.append(f"_M[{name!r}] = _macro_as_float({name!r})")
+                env[name] = ("py", f"_M.get({name!r}, '')")
+        return lines
+
+    def cmd_continue(self, text, toks, stmt):
+        if self._real_loop_depth <= 0:
+            raise Unsupported(
+                "continue is only supported inside while loops and dynamic-bounds forvalues loops"
+            )
+        body, options = self._body_and_options(text, toks)
+        if body.strip():
+            raise Unsupported("continue takes no arguments")
+        self._check_options(options, {"break"})
+        return ["break" if "break" in options else "continue"]
 
     # -- macros ------------------------------------------------------------
 

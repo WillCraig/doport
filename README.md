@@ -148,7 +148,7 @@ Unchecked items are the visible roadmap.
 - [x] Stata command abbreviations (`sum`, `tab`, `g`, `loc`, `glo`, ...)
 - [x] `program define` / `end` (and bare `program NAME`): user programs are inlined at call sites with positional/named args; `syntax namelist`/`varlist`/`anything`/`name` and the `eclass` option supported (other syntax specs/options unsupported); `ereturn post`/`local`/`scalar` supported; `exit`/`return` unsupported
 - [x] `else` blocks (including `else if` chains)
-- [ ] `while` loops
+- [x] `while` loops (scalar condition re-evaluated each iteration; loop-carried locals/globals become runtime values, so they work in expression and string positions but not inside variable names; `continue` / `continue, break` supported inside `while` and dynamic-bounds `forvalues`)
 - [ ] Extended macro functions (`: word count`, `: list`, ...; only `: coleq` / `: colfullnames` / `: rowfullnames` supported)
 - [ ] `mata`
 
