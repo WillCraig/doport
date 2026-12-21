@@ -36,7 +36,9 @@ COMMAND: /[A-Za-z_][A-Za-z0-9_]*/
 NAME.2: /[A-Za-z_][A-Za-z0-9_]*/
 NUMBER.2: /(\d+\.\d*|\d+|\.\d+)([eE][+-]?\d+)?/
 MISSING.3: /\.(?![0-9A-Za-z])[a-z]?/ | /\.[a-z](?![A-Za-z0-9_])/
-STRING.3: /"(?:[^"\\]|\\.)*"/ | /`"(?:[^"])*"'/
+// A compound string `"..."' ends at the first "' sequence, so embedded
+// simple quotes are content (e.g. `"x "y z" "').
+STRING.3: /"(?:[^"\\]|\\.)*"/ | /`"(?:[^"]|"(?!'))*"'/
 MACRO.3: /`[^']*'/
 GLOBALM.3: /\$\{[^}]*\}/ | /\$[A-Za-z_][A-Za-z0-9_]*/
 FACTORNAME.3: /(ib\d+|bn\d*|i\d*|b\d*|o|c)\.[A-Za-z_][A-Za-z0-9_]*/
