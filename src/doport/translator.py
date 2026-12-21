@@ -3410,20 +3410,7 @@ class Translator:
             env[name] = ("py", f"_M.get({name!r}, '')")
             return [f"_M[{name!r}] = ({py})"]
         if after.startswith(":"):
-            ext = after[1:].strip()
-            m = re.match(r"([A-Za-z_][A-Za-z0-9_]*)\s*(.*)$", ext, re.DOTALL)
-            if not m:
-                raise Unsupported("malformed extended macro function")
-            fname = m.group(1).lower()
-            argstr = m.group(2).strip()
-            fnmap = {"coleq": "_coleq", "colfullnames": "_colfullnames", "rowfullnames": "_rowfullnames"}
-            if fname not in fnmap:
-                raise Unsupported(f"extended macro function :{fname} is not supported")
-            if "__S" in argstr or not VAR_RE.match(argstr):
-                raise Unsupported(f":{fname} needs a plain matrix name")
-            py = f"{fnmap[fname]}({argstr!r})"
-            env[name] = ("py", f"_M.get({name!r}, '')")
-            return [f"_M[{name!r}] = ({py})"]
+            return self._extended_macro(name, after[1:].strip(), env)
         # quoted string (single string token consuming the rest)
         atoks = lex_statement(after)
         if len(atoks) == 1 and atoks[0].type == "STRING":
@@ -3437,6 +3424,195 @@ class Translator:
         # bare text/list
         env[name] = ("str", after)
         return [f"_M[{name!r}] = {after!r}"]
+
+    # -- extended macro functions ------------------------------------------
+
+    def _ext_resolve_text(self, text: str) -> str:
+        """Expand static macros in an extended-function argument.
+
+        Dynamic macro values stay UNVERIFIED: they are only known at runtime.
+        """
+        expanded = self.expand_macros(text.strip())
+        if "__S" in expanded:
+            raise Unsupported("extended macro function argument is dynamic")
+        return expanded
+
+    @staticmethod
+    def _macro_words(text: str) -> list[str]:
+        """Stata tokenization: space separated words, quoted spans grouped.
+
+        Matching quotes are stripped from the token, as `tokenize` does.
+        """
+        words: list[str] = []
+        i, n = 0, len(text)
+        while i < n:
+            if text[i].isspace():
+                i += 1
+                continue
+            if text.startswith('`"', i):
+                j = text.find('"\'', i + 2)
+                if j == -1:
+                    words.append(text[i + 2 :])
+                    break
+                words.append(text[i + 2 : j])
+                i = j + 2
+                continue
+            if text[i] == '"':
+                j = text.find('"', i + 1)
+                if j == -1:
+                    words.append(text[i + 1 :])
+                    break
+                words.append(text[i + 1 : j])
+                i = j + 1
+                continue
+            j = i
+            while j < n and not text[j].isspace():
+                j += 1
+            words.append(text[i:j])
+            i = j
+        return words
+
+    def _static_macro_value(self, env: dict, mname: str, what: str) -> str:
+        entry = env.get(mname)
+        if entry is None:
+            return ""
+        if entry[0] != "str":
+            raise Unsupported(f"{what} macro {mname} is dynamic")
+        return entry[1]
+
+    def _macro_string_arg(self, raw: str) -> str:
+        """One string argument of an extended function: "..." or a static macro."""
+        toks = lex_statement(raw.strip())
+        if len(toks) != 1:
+            raise Unsupported(f"expected one string argument, got {raw!r}")
+        tok = toks[0]
+        if tok.type == "STRING":
+            return self._decode_stata_string(tok.value)
+        if tok.type in ("MACRO", "GLOBALM"):
+            val = self._ext_resolve_text(tok.value).strip()
+            if len(val) >= 2 and val[0] == '"' and val[-1] == '"':
+                return val[1:-1]
+            return val
+        raise Unsupported(f"expected a quoted string, got {raw!r}")
+
+    def _extended_macro(self, name: str, ext: str, env: dict) -> list[str]:
+        m = re.match(r"([A-Za-z_][A-Za-z0-9_]*)\s*(.*)$", ext, re.DOTALL)
+        if not m:
+            raise Unsupported("malformed extended macro function")
+        fname = m.group(1).lower()
+        argstr = m.group(2).strip()
+
+        fnmap = {"coleq": "_coleq", "colfullnames": "_colfullnames", "rowfullnames": "_rowfullnames"}
+        if fname in fnmap:
+            if "__S" in argstr or not VAR_RE.match(argstr):
+                raise Unsupported(f":{fname} needs a plain matrix name")
+            py = f"{fnmap[fname]}({argstr!r})"
+            env[name] = ("py", f"_M.get({name!r}, '')")
+            return [f"_M[{name!r}] = ({py})"]
+
+        if fname == "word":
+            words = self._macro_words(self._ext_resolve_text(argstr))
+            if not words:
+                raise Unsupported("word needs an argument")
+            if words[0].lower() == "count":
+                result = str(len(words) - 1)
+            else:
+                try:
+                    idx = int(words[0])
+                except ValueError:
+                    raise Unsupported("word index must be a number") from None
+                rest = words[1:]
+                if rest and rest[0].lower() == "of":
+                    rest = rest[1:]
+                result = rest[idx - 1] if 1 <= idx <= len(rest) else ""
+            env[name] = ("str", result)
+            return [f"_M[{name!r}] = {result!r}"]
+
+        if fname in ("strlen", "ustrlen"):
+            m2 = re.match(r"(local|global)\s+([A-Za-z_][A-Za-z0-9_]*)\s*$", argstr, re.I)
+            if not m2:
+                raise Unsupported(f":{fname} needs 'local name' or 'global name'")
+            src_env = self.globals if m2.group(1).lower() == "global" else self.locals
+            value = self._static_macro_value(src_env, m2.group(2), fname)
+            result = str(len(value.encode("utf-8")) if fname == "strlen" else len(value))
+            env[name] = ("str", result)
+            return [f"_M[{name!r}] = {result!r}"]
+
+        if fname == "copy":
+            m2 = re.match(r"(local|global)\s+([A-Za-z_][A-Za-z0-9_]*)\s*$", argstr, re.I)
+            if not m2:
+                raise Unsupported(":copy needs 'local name' or 'global name'")
+            src_env = self.globals if m2.group(1).lower() == "global" else self.locals
+            value = self._static_macro_value(src_env, m2.group(2), "copy")
+            env[name] = ("str", value)
+            return [f"_M[{name!r}] = {value!r}"]
+
+        if fname == "subinstr":
+            return self._ext_subinstr(name, argstr, env)
+
+        raise Unsupported(f"extended macro function :{fname} is not supported")
+
+    def _ext_subinstr(self, name: str, argstr: str, env: dict) -> list[str]:
+        m = re.match(r"(local|global)\s+([A-Za-z_][A-Za-z0-9_]*)\s*(.*)$", argstr, re.I | re.DOTALL)
+        if not m:
+            raise Unsupported("subinstr needs 'local name' or 'global name'")
+        src_env = self.globals if m.group(1).lower() == "global" else self.locals
+        src_name = m.group(2)
+        rest = m.group(3).strip()
+        # split options at the first depth-0 comma outside quotes
+        body, opt_text = rest, ""
+        in_str = False
+        depth = 0
+        for i, c in enumerate(rest):
+            if in_str:
+                if c == '"':
+                    in_str = False
+                continue
+            if c == '"':
+                in_str = True
+            elif c in "([":
+                depth += 1
+            elif c in ")]":
+                depth = max(depth - 1, 0)
+            elif c == "," and depth == 0:
+                body, opt_text = rest[:i].strip(), rest[i + 1 :].strip()
+                break
+        btoks = lex_statement(body) if body else []
+        if len(btoks) != 2:
+            raise Unsupported("subinstr needs from and to strings")
+        frm = self._macro_string_arg(body[btoks[0].start : btoks[0].end])
+        to = self._macro_string_arg(body[btoks[1].start : btoks[1].end])
+        if not frm:
+            raise Unsupported("subinstr with an empty from string is not supported")
+        count_spec = None
+        if opt_text:
+            cm = re.search(r"count\(\s*(local|global)\s+([A-Za-z_][A-Za-z0-9_]*)\s*\)", opt_text, re.I)
+            if cm:
+                count_spec = (cm.group(1).lower(), cm.group(2))
+                opt_text = opt_text[: cm.start()] + " " + opt_text[cm.end() :]
+            words = [w.lower() for w in opt_text.replace(",", " ").split()]
+            unknown = [w for w in words if w not in ("all", "word")]
+            if unknown:
+                raise Unsupported(f"subinstr option not supported: {unknown[0]}")
+        else:
+            words = []
+        value = self._static_macro_value(src_env, src_name, "subinstr")
+        if "word" in words:
+            pattern = re.compile(r"(?:(?<=\s)|^)" + re.escape(frm) + r"(?=\s|$)")
+            new, n = pattern.subn(to, value, count=0 if "all" in words else 1)
+        elif "all" in words:
+            new, n = value.replace(frm, to), value.count(frm)
+        else:
+            new = value.replace(frm, to, 1)
+            n = 1 if frm in value else 0
+        src_env[src_name] = ("str", new)
+        env[name] = ("str", new)
+        lines = [f"_M[{src_name!r}] = {new!r}", f"_M[{name!r}] = {new!r}"]
+        if count_spec:
+            cenv = self.globals if count_spec[0] == "global" else self.locals
+            cenv[count_spec[1]] = ("str", str(n))
+            lines.append(f"_M[{count_spec[1]!r}] = {str(n)!r}")
+        return lines
 
     def _try_fold_number(self, py: str):
         try:
