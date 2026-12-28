@@ -102,7 +102,7 @@ _PUTEXCEL_NFORMATS = {
 
 _PUTEXCEL_RESULTSET_RE = re.compile(r"^(e|r)(scalar|macro|matrix)(n(ame(s)?)?)?s?$|^(e|r)names$")
 
-PREFIXES = ("bysort", "by", "quietly", "noisily", "capture", "capt", "cap", "surely", "qui", "svy")
+PREFIXES = ("bysort", "by", "quietly", "noisily", "capture", "capt", "cap", "surely", "qui", "svy", "jackknife")
 BY_COMMANDS = {
     "generate",
     "replace",
@@ -415,7 +415,7 @@ class Translator:
         prefixes = []
         rest = text.strip()
         while True:
-            m = re.match(r"(bysort|by|quietly|noisily|capture|capt|cap|surely|qui|svy)\b([^:]*):", rest)
+            m = re.match(r"(bysort|by|quietly|noisily|capture|capt|cap|surely|qui|svy|jackknife)\b([^:]*):", rest)
             if m:
                 kind = m.group(1)
                 kind = {"cap": "capture", "capt": "capture", "qui": "quietly"}.get(kind, kind)
@@ -475,6 +475,8 @@ class Translator:
         if kind == "capture":
             inner = self._with_prefixes(prefixes, rest, stmt, idx + 1) or ["pass"]
             return ["_rc = 0", "try:"] + self._indent(inner) + ["except Exception:", "    _rc = 1"]
+        if kind == "jackknife":
+            return self._jackknife_prefix(prefixes, rest, stmt, idx, args)
         if kind in ("by", "bysort"):
             byvars = self._var_tokens(args)
             for v in byvars:
@@ -506,6 +508,72 @@ class Translator:
     @staticmethod
     def _indent(lines: list[str]) -> list[str]:
         return [("    " + ln if ln.strip() else ln) for ln in lines]
+
+    def _jackknife_prefix(self, prefixes, rest, stmt, idx, args) -> list[str]:
+        opt_text = args.strip()
+        opts = {}
+        if opt_text:
+            if not opt_text.startswith(","):
+                raise Unsupported("jackknife exp_list is not supported (default _b coefficients only)")
+            opts = {k.lower(): v for k, v in self._parse_options(opt_text[1:].strip()).items()}
+            self._check_options(opts, {"mse", "level"})
+        if "mse" in opts and opts["mse"] is not True:
+            raise Unsupported("jackknife mse takes no argument")
+        mse = "mse" in opts
+        level = 95.0
+        if "level" in opts:
+            try:
+                level = float(str(opts["level"]).strip())
+            except ValueError:
+                raise Unsupported("jackknife level() must be a number") from None
+            if not (0 < level < 100):
+                raise Unsupported("jackknife level() must be between 0 and 100")
+        if idx + 1 < len(prefixes):
+            raise Unsupported("jackknife: nested prefixes inside the command are not supported")
+        cmd_word = rest.split()[0].lower() if rest.split() else ""
+        cmd_word = ALIASES.get(cmd_word, cmd_word)
+        if cmd_word not in ("reg", "regress"):
+            raise Unsupported("jackknife: only unweighted regress is supported in v1")
+        inner = self._with_prefixes(prefixes, rest, stmt, idx + 1)
+        fit_lines = [ln for ln in inner if "_fit_model(" in ln]
+        if len(fit_lines) != 1 or not fit_lines[0].lstrip().startswith("_last = _fit_model("):
+            raise Unsupported("jackknife: unsupported inner regress form")
+        fit_line = fit_lines[0]
+        for banned in (
+            "sample_mask=", "weights=", "weight_type=", "cluster_var=", "cluster_vars=",
+            "offset=", "svy=True", "panel_var=", "fe_vars=",
+        ):
+            if banned in fit_line:
+                raise Unsupported(f"jackknife: inner regress feature {banned.rstrip('=')} is not supported")
+        if "family='ols'" not in fit_line or "vce='unadjusted'" not in fit_line:
+            raise Unsupported("jackknife: inner regress must use default OLS VCE")
+        inner1 = self._indent(inner)
+        inner2 = self._indent(self._indent(inner))
+        lines = [
+            "_jk_orig_df = df",
+            "_jk_snap = _jk_snapshot()",
+            "_jk_full_buf = io.StringIO()",
+            "with contextlib.redirect_stdout(_jk_full_buf):",
+            *inner1,
+            "_jk_full = _last",
+            "if list(_jk_full.get('sample_index', [])) != list(df.index):",
+            "    raise RuntimeError("
+            "\"jackknife: inner regress must use every observation; missing values are not supported in v1\")",
+            "_jk_full_params = _jk_collect_params(_jk_full)",
+            "_jk_n = len(df)",
+            "_jk_reps = []",
+            "for _jk_i in range(_jk_n):",
+            "    df = _jk_orig_df.drop(index=_jk_orig_df.index[_jk_i]).reset_index(drop=True)",
+            "    _jk_restore(_jk_snap)",
+            "    with contextlib.redirect_stdout(io.StringIO()):",
+            *inner2,
+            "    _jk_reps.append(_jk_collect_params(_last))",
+            "df = _jk_orig_df",
+            "_jk_restore(_jk_snap)",
+            f"_jk_finish_reg(_jk_full, _jk_full_params, _jk_reps, mse={mse!r}, level={level!r})",
+            "_print_jackknife_reg(_last)",
+        ]
+        return lines
 
     # -- blocks ------------------------------------------------------------
 

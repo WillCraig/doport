@@ -1,0 +1,41 @@
+# Stata 18 [R] jackknife manual, Example 5 (p.11):
+# https://www.stata.com/manuals/rjackknife.pdf
+# `jackknife: regress mpg weight trunk` on auto.dta. Expected values are the
+# published coefficients, jackknife SEs, t, p, 95% CI and model statistics.
+# t for trunk is printed as -0.65 (2 decimals) in the manual.
+name: stata_manual_jackknife
+source: "Stata 18 [R] jackknife manual, Example 5 (p.11): https://www.stata.com/manuals/rjackknife.pdf"
+data:
+  url: "https://www.stata-press.com/data/r18/auto.dta"
+  filename: auto.dta
+stata: |
+  use "auto.dta", clear
+  jackknife: regress mpg weight trunk
+status: active
+tol: {abs: 0.005, rel: 0.001}
+expected:
+  - {label: "Number of obs", value: 74}
+  - {label: "Replications", value: 74}
+  - {label: "F(2, 73)", value: 78.10}
+  - {label: "Prob > F", value: 0.0000}
+  - {label: "R-squared", value: 0.6543}
+  - {label: "Adj R-squared", value: 0.6446}
+  - {label: "Root MSE", value: 3.4492}
+  - {label: "weight coef", value: -0.0056527}
+  - {label: "weight jackknife se", value: 0.0010216}
+  - {label: "weight t", value: -5.53}
+  - {label: "weight p", value: 0.000}
+  - {label: "weight ci lo", value: -0.0076887}
+  - {label: "weight ci hi", value: -0.0036167}
+  - {label: "trunk coef", value: -0.096229}
+  - {label: "trunk jackknife se", value: 0.1486236}
+  - {label: "trunk t", value: -0.65}
+  - {label: "trunk p", value: 0.519}
+  - {label: "trunk ci lo", value: -0.3924354}
+  - {label: "trunk ci hi", value: 0.1999773}
+  - {label: "_cons coef", value: 39.68913}
+  - {label: "_cons jackknife se", value: 1.873324}
+  - {label: "_cons t", value: 21.19}
+  - {label: "_cons p", value: 0.000}
+  - {label: "_cons ci lo", value: 35.9556}
+  - {label: "_cons ci hi", value: 43.42266}

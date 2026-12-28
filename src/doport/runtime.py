@@ -3614,6 +3614,145 @@ def _fit_mean(vars_, level=95, sample_mask=None, svy=False, svy_subpop=None):
     return res
 
 
+def _jk_snapshot():
+    g = globals()
+    return {
+        "last": g.get("_last"),
+        "e": dict(g.get("_e") or {}),
+        "r": dict(g.get("_r") or {}),
+        "M": dict(g.get("_M") or {}),
+        "estimates": dict(g.get("_estimates") or {}),
+        "matrices": dict(g.get("_matrices") or {}),
+        "rc": g.get("_rc", 0),
+    }
+
+
+def _jk_restore(snap):
+    g = globals()
+    g["_last"] = snap["last"]
+    g["_e"] = dict(snap["e"])
+    g["_r"] = dict(snap["r"])
+    g["_M"] = dict(snap["M"])
+    g["_estimates"] = dict(snap["estimates"])
+    g["_matrices"] = dict(snap["matrices"])
+    g["_rc"] = snap["rc"]
+
+
+def _jk_collect_params(res):
+    if not res or "params" not in res:
+        raise RuntimeError("jackknife: inner command did not produce coefficients")
+    return res["params"].astype(float).copy()
+
+
+def _jk_finish_reg(full, theta, reps, mse=False, level=95):
+    idx = list(theta.index)
+    n = len(reps)
+    if n < 2:
+        raise RuntimeError("jackknife requires at least two replications")
+    if len(idx) == 0:
+        raise RuntimeError("jackknife: inner regression has no coefficients")
+    mat = np.empty((n, len(idx)), dtype=float)
+    for i, rep in enumerate(reps):
+        for j, nm in enumerate(idx):
+            if nm not in rep.index:
+                raise RuntimeError(f"jackknife: coefficient {nm!r} missing in replication {i + 1}")
+            mat[i, j] = float(rep[nm])
+    b = np.array([float(theta[nm]) for nm in idx], dtype=float)
+    if mse:
+        bbar = mat.mean(axis=0)
+        V = ((n - 1.0) / n) * ((mat - bbar).T @ (mat - bbar))
+    else:
+        pseudo = n * b[None, :] - (n - 1.0) * mat
+        pbar = pseudo.mean(axis=0)
+        V = ((pseudo - pbar).T @ (pseudo - pbar)) / (n * (n - 1.0))
+    params = pd.Series(b, index=idx)
+    cov = pd.DataFrame(V, index=idx, columns=idx)
+    bse = pd.Series(np.sqrt(np.maximum(np.diag(V), 0.0)), index=idx)
+    tvals = params / bse.replace(0, np.nan)
+    pvals = pd.Series(
+        2 * _stats.t.sf(np.abs(tvals.to_numpy(dtype=float)), max(n - 1, 1)), index=idx
+    )
+    nobs = full.get("nobs")
+    kpar = len(idx)
+    r2 = full.get("r2")
+    adj_r2 = None
+    if r2 is not None and nobs and nobs > kpar:
+        adj_r2 = 1.0 - (1.0 - float(r2)) * (nobs - 1) / (nobs - kpar)
+    root_mse = None
+    yv = full.get("yvar")
+    samp = full.get("sample")
+    fitted = full.get("fitted_sample")
+    if yv and samp is not None and fitted is not None and yv in samp.columns and nobs and nobs > kpar:
+        y = pd.to_numeric(samp[yv], errors="coerce").to_numpy(dtype=float)
+        fit = np.asarray(fitted, dtype=float)
+        sse = float(np.sum((y - fit) ** 2))
+        root_mse = float(np.sqrt(max(sse, 0.0) / (nobs - kpar)))
+    slopes = [i for i, nm in enumerate(idx) if nm != "_cons"]
+    fstat = fp = None
+    fdf = 0
+    if slopes:
+        bs = b[slopes]
+        Vs = V[np.ix_(slopes, slopes)]
+        fstat = float(bs @ np.linalg.pinv(Vs) @ bs / len(slopes))
+        fp = float(_stats.f.sf(fstat, len(slopes), max(n - 1, 1)))
+        fdf = len(slopes)
+    full["params"] = params
+    full["all_params"] = params
+    full["cov"] = cov
+    full["bse"] = bse
+    full["tvalues"] = tvals
+    full["pvalues"] = pvals
+    full["df_resid"] = float(max(n - 1, 1))
+    full["level"] = float(level)
+    full["vce"] = "jackknife"
+    full["jackknife"] = n
+    full["jackknife_mse"] = bool(mse)
+    full["f_stat"] = fstat
+    full["f_pvalue"] = fp
+    full["f_df_model"] = float(fdf)
+    full["jk_adj_r2"] = adj_r2
+    full["jk_root_mse"] = root_mse
+    globals()["_last"] = full
+    globals()["_estimates"]["__last__"] = full
+    globals()["_e"] = _e_from(full)
+    return full
+
+
+def _print_jackknife_reg(res):
+    n = int(res.get("jackknife", 0))
+    print("Jackknife results")
+    print("Linear regression")
+    print(f"Number of obs = {res.get('nobs')}")
+    print(f"Replications = {n}")
+    fstat = res.get("f_stat")
+    if fstat is not None and fstat == fstat:
+        print(
+            f"F({int(res.get('f_df_model', 0))}, {max(n - 1, 1)}) = "
+            f"{_fmt_num(fstat)} Prob > F = {_fmt_num(res.get('f_pvalue'))}"
+        )
+    if res.get("r2") is not None and res["r2"] == res["r2"]:
+        print(f"R-squared = {_fmt_num(res['r2'])}")
+    if res.get("jk_adj_r2") is not None:
+        print(f"Adj R-squared = {_fmt_num(res['jk_adj_r2'])}")
+    if res.get("jk_root_mse") is not None:
+        print(f"Root MSE = {_fmt_num(res['jk_root_mse'])}")
+    level = float(res.get("level", 95))
+    crit = float(_stats.t.ppf(1 - (1 - level / 100.0) / 2, max(n - 1, 1)))
+    print(
+        f"{res.get('yvar')}  Coef.  Jackknife std. err.  t  P>|t|  "
+        f"[{level:.0f}% conf. interval]"
+    )
+    for nm in res["params"].index:
+        coef = float(res["params"][nm])
+        se = float(res["bse"][nm])
+        tv = float(res["tvalues"][nm])
+        pv = float(res["pvalues"][nm])
+        print(
+            f"{nm} {_fmt_num(coef)} {_fmt_num(se)} {_fmt_num(tv)} {_fmt_num(pv)} "
+            f"{_fmt_num(coef - crit * se)} {_fmt_num(coef + crit * se)}"
+        )
+
+
 def _robust_glm(model, cluster_var, vce, sub):
     if cluster_var is not None:
         try:

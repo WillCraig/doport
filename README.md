@@ -116,7 +116,7 @@ Unchecked items are the visible roadmap.
 - [x] `glm` (partial: binomial/poisson families with logit/probit/cloglog/log/identity/power links plus gaussian/normal with identity link (default family; OIM VCE, `noconstant`), binomial denominators, `offset()`/`exposure()` for binomial/poisson only; conventional OIM VCE only — gamma/nbinomial/igaussian families, non-identity gaussian links, weights/offset() for gaussian, and `vce(robust/cluster)` not supported), `cloglog`, `mlogit` (partial: `baseoutcome()`/`rrr` supported; weights and postestimation — `predict`/`margins`/`test`/`lincom`/`esttab` — not supported, except `estat ic`); `mprobit` pending
 - [ ] `sem` / `gsem`, `mixed`, survival models (`stcox`, `streg`)
 - [x] `xtlogit` (partial: `xtlogit, fe` = Chamberlain conditional logit with conventional VCE, `or` display, `predict, xb`; `xtlogit`/`xtlogit, re` = random-effects logit via adaptive Gauss–Hermite quadrature (default 12 points; `intpoints()`/`intmethod(mvaghermite|ghermite)`, `noconstant`, `or` display, conventional OIM VCE, `/lnsig2u`/`sigma_u`/`rho`) — `pa`, weights, and `vce()` options not supported)
-- [ ] `bootstrap:` / `jackknife:` prefixes
+- [x] `jackknife:` prefix (partial: default `_b` coefficients after unweighted OLS `regress` on a complete estimation sample, with `mse` and `level()` options; exp lists, `cluster()`/`keep`/`saving()`, and other commands unsupported) — `bootstrap:` prefix still pending/unsupported
 - [ ] `heckman` and other selection models
 
 ### Postestimation
