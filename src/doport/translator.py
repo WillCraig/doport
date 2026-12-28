@@ -22,6 +22,7 @@ from __future__ import annotations
 import ast
 import fnmatch
 import re
+import unicodedata
 from itertools import combinations
 from pathlib import Path
 
@@ -3614,6 +3615,9 @@ class Translator:
         if fname == "subinstr":
             return self._ext_subinstr(name, argstr, env)
 
+        if fname == "piece":
+            return self._ext_piece(name, argstr, env)
+
         if fname == "list":
             return self._ext_list(name, argstr, env)
 
@@ -3710,6 +3714,91 @@ class Translator:
             cenv[count_spec[1]] = ("str", str(n))
             lines.append(f"_M[{count_spec[1]!r}] = {str(n)!r}")
         return lines
+
+    @staticmethod
+    def _display_columns(text: str) -> int:
+        """Display columns per Stata: East Asian wide/fullwidth = 2, zero-width = 0."""
+        width = 0
+        for ch in text:
+            if unicodedata.combining(ch) or unicodedata.category(ch) in ("Mn", "Me", "Cf"):
+                continue
+            width += 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+        return width
+
+    @classmethod
+    def _split_display_chunks(cls, word: str, width: int) -> list[str]:
+        chunks: list[str] = []
+        cur = ""
+        cur_w = 0
+        for ch in word:
+            cw = cls._display_columns(ch)
+            if cur and cur_w + cw > width:
+                chunks.append(cur)
+                cur, cur_w = "", 0
+            cur += ch
+            cur_w += cw
+        if cur:
+            chunks.append(cur)
+        return chunks
+
+    @classmethod
+    def _wrap_pieces(cls, text: str, width: int, nobreak: bool) -> list[str]:
+        """Greedy word-wrap of a static string into display-column pieces."""
+        matches = list(re.finditer(r"\S+", text))
+        if not matches:
+            return [""]
+        pieces: list[str] = []
+        cur: str | None = None
+        prev_end = 0
+        for m in matches:
+            word = m.group(0)
+            sep = text[prev_end : m.start()] if prev_end else ""
+            prev_end = m.end()
+            ww = cls._display_columns(word)
+            if cur is not None:
+                cand = cur + (sep or " ") + word
+                if cls._display_columns(cand) <= width:
+                    cur = cand
+                    continue
+                pieces.append(cur)
+                cur = None
+            if ww <= width or nobreak:
+                cur = word
+            else:
+                chunks = cls._split_display_chunks(word, width)
+                pieces.extend(chunks[:-1])
+                cur = chunks[-1] if chunks else ""
+        if cur is not None:
+            pieces.append(cur)
+        return pieces
+
+    def _ext_piece(self, name: str, argstr: str, env: dict) -> list[str]:
+        expanded = self._ext_resolve_text(argstr)
+        m = re.match(r"(\d+)\s+(\d+)\s+of\s+(.*)$", expanded, re.I | re.S)
+        if not m:
+            raise Unsupported("piece needs '# # of \"string\"'")
+        idx, width = int(m.group(1)), int(m.group(2))
+        if idx < 1 or width < 1:
+            raise Unsupported("piece number and width must be positive")
+        rest = m.group(3).strip()
+        toks = lex_statement(rest)
+        if not toks or toks[0].type != "STRING":
+            raise Unsupported("piece needs a quoted string")
+        tok = toks[0]
+        tail = rest[tok.end :].strip()
+        nobreak = False
+        if tail:
+            if not tail.startswith(","):
+                raise Unsupported("unexpected text after piece string")
+            opt = tail[1:].strip().lower()
+            if opt != "nobreak":
+                raise Unsupported(f"piece option not supported: {opt!r}")
+            nobreak = True
+        text = self._decode_stata_string(tok.value)
+        pieces = self._wrap_pieces(text, width, nobreak)
+        result = pieces[idx - 1] if idx <= len(pieces) else ""
+        env[name] = ("str", result)
+        return [f"_M[{name!r}] = {result!r}"]
 
     def _list_macname(self, raw: str):
         """Parse `name`, `local(name)` or `global(name)` plus the remaining text."""

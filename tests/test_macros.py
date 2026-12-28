@@ -299,3 +299,80 @@ def test_matrix_metadata_dynamic_matrix_unverified(run):
     src = "mat A = J(2,2,1)\nlocal n = _N\nlocal rn : rowsof `n'\n"
     _, _, res = run(src)
     assert res.unverified_count >= 1
+
+
+def test_piece_wraps_words_at_display_width(run):
+    src = (
+        'local s "the quick brown fox jumps over the lazy dog"\n'
+        'local p1 : piece 1 12 of "`s\'"\n'
+        'local p2 : piece 2 12 of "`s\'"\n'
+        'local p3 : piece 3 12 of "`s\'"\n'
+        'local p4 : piece 4 12 of "`s\'"\n'
+        'local p5 : piece 5 12 of "`s\'"\n'
+        'display "1=[`p1\'] 2=[`p2\'] 3=[`p3\'] 4=[`p4\'] 5=[`p5\']"\n'
+    )
+    _, out, res = run(src)
+    assert res.unverified_count == 0
+    assert "1=[the quick] 2=[brown fox] 3=[jumps over] 4=[the lazy dog] 5=[]" in out
+
+
+def test_piece_nobreak_keeps_long_word_whole(run):
+    src = (
+        'local s "alpha supercalifragilistic beta"\n'
+        'local p1 : piece 1 10 of "`s\'", nobreak\n'
+        'local p2 : piece 2 10 of "`s\'", nobreak\n'
+        'local p3 : piece 3 10 of "`s\'", nobreak\n'
+        'display "1=[`p1\'] 2=[`p2\'] 3=[`p3\']"\n'
+    )
+    _, out, res = run(src)
+    assert res.unverified_count == 0
+    assert "1=[alpha] 2=[supercalifragilistic] 3=[beta]" in out
+
+
+def test_piece_breaks_long_word_without_nobreak(run):
+    src = (
+        'local s "abcdefghijk xy"\n'
+        'local p1 : piece 1 5 of "`s\'"\n'
+        'local p2 : piece 2 5 of "`s\'"\n'
+        'local p3 : piece 3 5 of "`s\'"\n'
+        'local p4 : piece 4 5 of "`s\'"\n'
+        'display "1=[`p1\'] 2=[`p2\'] 3=[`p3\'] 4=[`p4\']"\n'
+    )
+    _, out, res = run(src)
+    assert res.unverified_count == 0
+    assert "1=[abcde] 2=[fghij] 3=[k xy] 4=[]" in out
+
+
+def test_piece_display_columns_wide_chars(run):
+    src = (
+        'local s "ab 中文字"\n'
+        'local p1 : piece 1 6 of "`s\'"\n'
+        'local p2 : piece 2 6 of "`s\'"\n'
+        'display "1=[`p1\'] 2=[`p2\']"\n'
+    )
+    _, out, res = run(src)
+    assert res.unverified_count == 0
+    assert "1=[ab] 2=[中文字]" in out
+
+
+def test_piece_comma_inside_string_and_macro_expansion(run):
+    src = (
+        'local lab "hello world"\n'
+        'local p : piece 2 7 of "`lab\'"\n'
+        'local q : piece 1 5 of "a, b c d"\n'
+        'display "p=[`p\'] q=[`q\']"\n'
+    )
+    _, out, res = run(src)
+    assert res.unverified_count == 0
+    assert "p=[world] q=[a, b]" in out
+
+
+def test_piece_dynamic_or_malformed_stays_unverified(run):
+    for snippet in (
+        "local n = _N\nlocal p : piece 1 `n' of \"abc\"\n",
+        'local p : piece 1 5 "abc"\n',
+        'local p : piece 1 5 of "abc", unknown\n',
+        'local p : piece 0 5 of "abc"\n',
+    ):
+        _, _, res = run(snippet)
+        assert res.unverified_count >= 1, snippet
