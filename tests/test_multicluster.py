@@ -109,3 +109,50 @@ def test_cluster_three_vars_unverified(tmp_path):
         dataframes={"in.dta": df},
     )
     assert res.unverified_count >= 1
+
+
+def test_reg_twoway_cluster_matches_pyfixest(tmp_path):
+    """Cross-check CGM two-way VCE against pyfixest (independent implementation).
+
+    Provenance: pyfixest 0.70.1. pyfixest's default ssc uses G_df="min" (the
+    smallest cluster count for every dimension), which differs from Stata's
+    per-dimension G/(G-1) correction; ssc(G_df="conventional", k_fixef="none")
+    makes it use each dimension's own cluster count, matching doport/Stata.
+    """
+    pf = pytest.importorskip("pyfixest")
+    df = _df2()
+    fit = pf.feols(
+        "y ~ x",
+        data=df,
+        vcov={"CRV1": "a + b"},
+        ssc=pf.ssc(G_df="conventional", k_fixef="none"),
+    )
+    ns, _, res = exec_do(
+        tmp_path,
+        'use "in.dta", clear\nreg y x, cluster(a b)\n',
+        dataframes={"in.dta": df},
+    )
+    assert res.unverified_count == 0
+    se = fit.se()
+    assert ns["_last"]["bse"]["x"] == pytest.approx(float(se["x"]), rel=1e-8)
+    assert ns["_last"]["bse"]["_cons"] == pytest.approx(float(se["Intercept"]), rel=1e-8)
+
+
+def test_reghdfe_twoway_cluster(tmp_path):
+    df = _df2()
+    # LSDV design mirroring runtime: _cons, x, id dummies (drop first level)
+    dums = pd.get_dummies(df["id"], prefix="id", drop_first=True, dtype=float)
+    Xdf = pd.concat(
+        [pd.DataFrame({"_cons": 1.0, "x": df["x"].to_numpy(float)}), dums.reset_index(drop=True)],
+        axis=1,
+    )
+    _, se = _cgm_se(
+        Xdf.to_numpy(float), df["y"].to_numpy(float), df["a"].to_numpy(), df["b"].to_numpy()
+    )
+    ns, _, res = exec_do(
+        tmp_path,
+        'use "in.dta", clear\nreghdfe y x, absorb(id) cluster(a b)\n',
+        dataframes={"in.dta": df},
+    )
+    assert res.unverified_count == 0
+    assert ns["_last"]["bse"]["x"] == pytest.approx(se[1], rel=1e-6)
