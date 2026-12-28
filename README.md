@@ -60,10 +60,14 @@ the directory's log numbers, and `--abs-tol`/`--rel-tol` to adjust matching tole
 
 Numbers are extracted from log **output lines only** (prompt lines starting with `.` or `>` are
 skipped, as are header/footer lines like `opened on`/`closed on`), with SMCL markup stripped and
-thousands separators handled. A log number matches if some not-yet-used Python-output number is
-within `abs_tol + rel_tol × |value|` (defaults: absolute 1.5e-3, relative 1e-3 — generous enough
-for Stata's printed rounding, tight enough to catch real differences). Each Python number can
-match at most one log number.
+thousands separators handled. A log number matches if some not-yet-used Python-output number
+agrees with it at the precision both sides printed: the tolerance is half a unit in each side's
+last printed digit (their rounding errors) plus one unit in the coarser side's last digit, so a
+translation that differs only beyond Stata's printed digits matches, while one that is wrong
+inside those digits does not. The report breaks matches down as exact / printed-precision /
+tolerance / mismatched. Each Python number can match at most one log number. (`--abs-tol` /
+`--rel-tol` still govern comparisons where a value has no printed form, e.g. the verified-fixture
+harness's stored expected values.)
 
 ## Support checklist
 
