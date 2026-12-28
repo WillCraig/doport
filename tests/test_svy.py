@@ -353,6 +353,101 @@ def test_svy_subpop_if_varname_and_combined(tmp_path):
     assert r["subpop_nobs"] == gt_comb["n_sub"]
 
 
+def test_mean_plain_vs_numpy_oracle(tmp_path):
+    rng = np.random.default_rng(3)
+    df = pd.DataFrame({"a": rng.normal(5, 2, 60), "b": rng.normal(-1, 1, 60)})
+    df.loc[3, "a"] = np.nan  # row drops from the joint estimation sample
+    df.loc[7, "b"] = np.nan
+    sub = df.dropna()
+    X = sub[["a", "b"]].to_numpy(float)
+    V = np.cov(X, rowvar=False, ddof=1) / len(sub)
+    src = 'use "in.dta", clear\nmean a b\n'
+    ns, _, res = exec_do(tmp_path, src, dataframes={"in.dta": df})
+    assert res.unverified_count == 0
+    r = ns["_last"]
+    assert r["nobs"] == len(sub)
+    assert r["df_resid"] == len(sub) - 1
+    assert r["params"]["a"] == pytest.approx(sub["a"].mean(), rel=1e-12)
+    assert r["params"]["b"] == pytest.approx(sub["b"].mean(), rel=1e-12)
+    assert r["bse"]["a"] == pytest.approx(np.sqrt(V[0, 0]), rel=1e-12)
+    assert r["cov"].loc["a", "b"] == pytest.approx(V[0, 1], rel=1e-12)
+    assert ns["_e"]["N"] == len(sub)
+
+
+def test_svy_mean_vs_independent_linearization(tmp_path):
+    df = _design_df()
+    df["z"] = df["x"] * 2 + 1
+    w = df["w"].to_numpy(float)
+    Xv = df[["y", "z"]].to_numpy(float)
+    W = w.sum()
+    b = (Xv * w[:, None]).sum(axis=0) / W
+    V = _lin_vce((Xv - b) * w[:, None], np.eye(2) / W, df)
+    src = 'use "in.dta", clear\nsvyset psu [pweight=w], strata(str)\nsvy: mean y z\n'
+    ns, _, res = exec_do(tmp_path, src, dataframes={"in.dta": df})
+    assert res.unverified_count == 0
+    r = ns["_last"]
+    assert r["params"]["y"] == pytest.approx(b[0], rel=1e-12)
+    assert r["params"]["z"] == pytest.approx(b[1], rel=1e-12)
+    assert r["bse"]["y"] == pytest.approx(np.sqrt(V[0, 0]), rel=1e-12)
+    assert r["bse"]["z"] == pytest.approx(np.sqrt(V[1, 1]), rel=1e-12)
+    assert r["cov"].loc["y", "z"] == pytest.approx(V[0, 1], rel=1e-12)
+    assert r["df_resid"] == 8 - 2
+    # lincom off the stored result uses the joint VCE
+    src += "lincom y - z\n"
+    ns, out, res = exec_do(tmp_path, src, dataframes={"in.dta": df})
+    assert res.unverified_count == 0
+    se_diff = np.sqrt(V[0, 0] + V[1, 1] - 2 * V[0, 1])
+    lincom_line = [ln for ln in out.splitlines() if ln.startswith("(1)")]
+    assert lincom_line, out
+    nums = [float(tok) for tok in lincom_line[-1].split()[1:]]
+    assert nums[0] == pytest.approx(b[0] - b[1], rel=1e-4)
+    assert nums[1] == pytest.approx(se_diff, rel=1e-4)
+
+
+def test_svy_mean_subpop_full_design(tmp_path):
+    df = _design_df(seed=11, per=8)
+    df["S"] = ((np.arange(len(df)) % 3) != 0).astype(float)
+    design_ok = df[["w", "str", "psu"]].notna().all(axis=1) & df["S"].notna()
+    in_pop = df["S"] != 0
+    model_ok = df["y"].notna()
+    fit_mask = design_ok & in_pop & model_ok
+    est_mask = design_ok & ((~in_pop) | model_ok)
+    fit_pos = fit_mask.loc[est_mask].to_numpy(dtype=bool)
+    est_df = df.loc[est_mask].reset_index(drop=True)
+    wf = df.loc[fit_mask, "w"].to_numpy(float)
+    yf = df.loc[fit_mask, "y"].to_numpy(float)
+    W = wf.sum()
+    b = float((wf * yf).sum() / W)
+    scores = np.zeros((len(est_df), 1))
+    scores[fit_pos, 0] = wf * (yf - b)
+    V = _lin_vce(scores, np.array([[1.0 / W]]), est_df)
+    src = 'use "in.dta", clear\nsvyset psu [pweight=w], strata(str)\nsvy, subpop(S): mean y\n'
+    ns, _, res = exec_do(tmp_path, src, dataframes={"in.dta": df})
+    assert res.unverified_count == 0
+    r = ns["_last"]
+    assert r["params"]["y"] == pytest.approx(b, rel=1e-12)
+    assert r["bse"]["y"] == pytest.approx(np.sqrt(V[0, 0]), rel=1e-12)
+    assert r["nobs"] == int(est_mask.sum())
+    assert r["subpop_nobs"] == int(fit_mask.sum())
+    assert r["df_resid"] == 8 - 2
+
+
+def test_mean_gates(tmp_path):
+    df = _design_df()
+    # weights on plain mean stay UNVERIFIED in this slice
+    _, _, res = exec_do(tmp_path, 'use "in.dta", clear\nmean y [aweight=w]\n', dataframes={"in.dta": df})
+    assert res.unverified_count >= 1
+    # unsupported option
+    _, _, res = exec_do(tmp_path, 'use "in.dta", clear\nmean y, over(str)\n', dataframes={"in.dta": df})
+    assert res.unverified_count >= 1
+    # predict after mean is not a thing
+    _, _, res = exec_do(tmp_path, 'use "in.dta", clear\nmean y\npredict phat\n', dataframes={"in.dta": df})
+    assert res.unverified_count >= 1
+    # svy: mean with no design fails loudly at runtime
+    with pytest.raises(RuntimeError, match="svyset"):
+        exec_do(tmp_path, 'use "in.dta", clear\nsvy: mean y\n', dataframes={"in.dta": df})
+
+
 def test_svy_subpop_logit_full_design(tmp_path):
     df = _design_df(seed=13, strata_ids=(1, 2), psus=(1, 2, 3, 4), per=10)
     df["S"] = ((np.arange(len(df)) % 4) != 0).astype(float)

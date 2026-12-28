@@ -3478,6 +3478,142 @@ def _fit_model(yvar, specs, family="ols", fe_vars=(), cluster_var=None, vce="una
     return res
 
 
+def _fit_mean(vars_, level=95, sample_mask=None, svy=False, svy_subpop=None):
+    """Stata `mean varlist` (and `svy: mean`): joint means with a VCE.
+
+    The estimation sample is the rows nonmissing on every variable in
+    the varlist (Stata reports one e(N)). Unweighted VCE is S/n with S
+    the sample covariance; under `svy:` the point estimate is the
+    pweighted mean and the VCE is Taylor-linearized with scores
+    w_i (x_i - b) and bread I/sum(w).
+    """
+    d = _df()
+    vars_ = list(vars_)
+    _svy_wname = None
+    _svy_design_vars = []
+    if svy:
+        if not _svy_design:
+            raise RuntimeError("svy: no survey design has been set (run svyset first)")
+        _svy_wname = _svy_design.get("weight")
+        for _k in ("weight", "strata", "psu", "fpc"):
+            _nm = _svy_design.get(_k)
+            if _nm and _nm not in _svy_design_vars:
+                _svy_design_vars.append(_nm)
+    num = {}
+    model_mask = pd.Series(True, index=d.index)
+    for c in vars_:
+        s = pd.to_numeric(d[c], errors="coerce")
+        if s.isna().all() and d[c].notna().any():
+            raise RuntimeError(f"mean: variable {c} is not numeric")
+        num[c] = s
+        model_mask &= s.notna()
+    sample_ok = pd.Series(True, index=d.index)
+    if sample_mask is not None:
+        sm_arr = np.asarray(sample_mask, dtype=bool)
+        if len(sm_arr) == len(d):
+            sample_ok &= pd.Series(sm_arr, index=d.index)
+    _subpop_mode = False
+    design_sub = None
+    _fit_in_design = None
+    _subpop_nobs = _subpop_npsu = _subpop_size = None
+    if svy:
+        design_ok = pd.Series(True, index=d.index)
+        for _nm in _svy_design_vars:
+            if _nm == _svy_wname or _nm == _svy_design.get("fpc"):
+                design_ok &= pd.to_numeric(d[_nm], errors="coerce").notna()
+            else:
+                design_ok &= d[_nm].notna()
+        if svy_subpop is not None:
+            _subpop_mode = True
+            status_ok, in_pop = svy_subpop
+            status_ok = pd.Series(np.asarray(status_ok, dtype=bool), index=d.index)
+            in_pop = pd.Series(np.asarray(in_pop, dtype=bool), index=d.index)
+            design_mask = sample_ok & design_ok & status_ok
+            fit_mask = design_mask & in_pop & model_mask
+            est_mask = design_mask & ((~in_pop) | model_mask)
+            strata_name = _svy_design.get("strata")
+            if strata_name:
+                fit_strata = set(d.loc[fit_mask, strata_name].dropna().unique().tolist())
+                est_mask = est_mask & d[strata_name].isin(fit_strata)
+            if not fit_mask.any():
+                raise RuntimeError("svy, subpop(): subpopulation has no observations in the estimation sample")
+            design_sub = d.loc[est_mask].copy()
+            sub = d.loc[fit_mask].copy()
+            _fit_in_design = fit_mask.to_numpy(dtype=bool)[est_mask.to_numpy(dtype=bool)]
+            _subpop_nobs = int(fit_mask.sum())
+            if _svy_design.get("psu"):
+                if strata_name:
+                    _subpop_npsu = int(
+                        sum(
+                            d.loc[fit_mask & (d[strata_name] == _h), _svy_design["psu"]].nunique(dropna=True)
+                            for _h in d.loc[fit_mask, strata_name].dropna().unique()
+                        )
+                    )
+                else:
+                    _subpop_npsu = int(d.loc[fit_mask, _svy_design["psu"]].nunique(dropna=True))
+            else:
+                _subpop_npsu = int(fit_mask.sum())
+            _subpop_size = (
+                float(pd.to_numeric(d.loc[fit_mask, _svy_wname], errors="coerce").sum())
+                if _svy_wname
+                else float(_subpop_nobs)
+            )
+        else:
+            sub = d.loc[model_mask & sample_ok & design_ok].copy()
+    else:
+        sub = d.loc[model_mask & sample_ok].copy()
+    if not len(sub):
+        raise RuntimeError("mean: no observations")
+    Xv = np.column_stack([num[c].loc[sub.index].to_numpy(dtype=float) for c in vars_])
+    k = len(vars_)
+    if svy:
+        w = pd.to_numeric(sub[_svy_wname], errors="coerce").to_numpy(dtype=float) if _svy_wname else np.ones(len(sub))
+        W = float(w.sum())
+        b = (Xv * w[:, None]).sum(axis=0) / W
+        scores = (Xv - b) * w[:, None]
+        bread = np.eye(k) / W
+        if _subpop_mode:
+            scores_full = np.zeros((len(design_sub), k))
+            scores_full[_fit_in_design] = scores
+            V, _df_r = _svy_linearized(scores_full, bread, design_sub)
+        else:
+            V, _df_r = _svy_linearized(scores, bread, sub)
+        df_resid = float(_df_r)
+    else:
+        b = Xv.mean(axis=0)
+        n = len(sub)
+        V = np.atleast_2d(np.cov(Xv, rowvar=False, ddof=1)) / n if n > 1 else np.full((k, k), np.nan)
+        df_resid = float(n - 1)
+    params = pd.Series(b, index=vars_)
+    cov = pd.DataFrame(V, index=vars_, columns=vars_)
+    bse = pd.Series(np.sqrt(np.maximum(np.diag(V), 0.0)), index=vars_)
+    bse = bse.where(~np.isnan(np.diag(V)), np.nan)
+    tvals = params / bse.replace(0, np.nan)
+    pvals = pd.Series(2 * _stats.t.sf(np.abs(tvals.to_numpy(dtype=float)), max(df_resid, 1.0)), index=vars_)
+    res = {
+        "params": params, "bse": bse, "pvalues": pvals, "tvalues": tvals,
+        "cov": cov, "all_params": params,
+        "nobs": int(len(design_sub)) if _subpop_mode else int(len(sub)),
+        "df_resid": df_resid, "r2": None, "llf": None,
+        "family": "mean", "cmd_name": "mean",
+        "yvar": vars_[0] if k == 1 else None, "vars": vars_,
+        "specs": [], "levels": {}, "fe_vars": [], "add_const": False,
+        "svy": bool(svy), "small": True, "dropped": [],
+        "sample": sub, "sample_index": list(sub.index),
+        "fitted_sample": None, "cluster_var": None, "vce": "linearized" if svy else "unadjusted",
+        "level": level, "panel_var": None, "aldof": 0.0,
+        "threshold_names": [], "weighted": bool(svy and _svy_wname),
+    }
+    if _subpop_mode:
+        res["subpop_nobs"] = _subpop_nobs
+        res["subpop_npsu"] = _subpop_npsu
+        res["subpop_size"] = _subpop_size
+    globals()["_last"] = res
+    globals()["_estimates"]["__last__"] = res
+    globals()["_e"] = _e_from(res)
+    return res
+
+
 def _robust_glm(model, cluster_var, vce, sub):
     if cluster_var is not None:
         try:
