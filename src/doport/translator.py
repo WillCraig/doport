@@ -161,6 +161,7 @@ class Translator:
         self.programs: dict[str, dict] = {}
         self._program_depth = 0
         self._svy_active = 0
+        self._svy_subpop = None
         self._real_loop_depth = 0
         self._known_labels: dict[str, str] = {}
         self._last_family: str | None = None
@@ -430,17 +431,31 @@ class Translator:
         if kind in ("noisily", "surely"):
             return self._with_prefixes(prefixes, rest, stmt, idx + 1)
         if kind == "svy":
-            if args.strip():
-                raise Unsupported("svy: options (subpop() and others) are not supported in v1")
+            opt_text = args.strip()
+            subpop_code = None
+            if opt_text:
+                if not opt_text.startswith(","):
+                    raise Unsupported("svy options must be preceded by a comma (svy, option: command)")
+                opt_text = opt_text[1:].strip()
+            if opt_text:
+                opts = {k.lower(): v for k, v in self._parse_options(opt_text).items()}
+                self._check_options(opts, {"subpop"})
+                raw = opts["subpop"]
+                if raw is True:
+                    raise Unsupported("subpop() needs [varname] [if exp]")
+                subpop_code = self._svy_subpop_code(str(raw))
             cmd_word = rest.split()[0].lower() if rest.split() else ""
             cmd_word = ALIASES.get(cmd_word, cmd_word)
             if cmd_word not in ("reg", "regress", "logit", "logistic", "probit", "poisson"):
                 raise Unsupported(f"svy: prefix is not supported for '{cmd_word}' in v1")
+            prev_subpop = getattr(self, "_svy_subpop", None)
             self._svy_active = getattr(self, "_svy_active", 0) + 1
+            self._svy_subpop = subpop_code
             try:
                 return self._with_prefixes(prefixes, rest, stmt, idx + 1)
             finally:
                 self._svy_active -= 1
+                self._svy_subpop = prev_subpop
         if kind == "quietly":
             inner = self._with_prefixes(prefixes, rest, stmt, idx + 1)
             return ["with contextlib.redirect_stdout(io.StringIO()):"] + self._indent(inner)
@@ -1095,6 +1110,35 @@ class Translator:
         if len(parts) == 1:
             return parts[0]
         return "(" + " & ".join(f"({p})" for p in parts) + ")"
+
+    def _svy_subpop_code(self, spec: str) -> str:
+        text = spec.strip()
+        if not text:
+            raise Unsupported("subpop() needs [varname] [if exp]")
+        var = None
+        cond = None
+        if re.match(r"^if\b", text):
+            cond = text[2:].strip()
+        else:
+            m = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\b(.*)$", text, re.S)
+            if not m:
+                raise Unsupported("subpop() needs [varname] [if exp]")
+            var = self._require_plain_var(m.group(1))
+            tail = m.group(2).strip()
+            if tail:
+                if not re.match(r"^if\b", tail):
+                    raise Unsupported("subpop() needs [varname] [if exp]")
+                cond = tail[2:].strip()
+        args = []
+        if var is not None:
+            args.append(f"var={var!r}")
+        if cond is not None:
+            if not cond:
+                raise Unsupported("subpop(if ...) needs a condition")
+            args.append(f"cond=({self._expr(cond)})")
+        if not args:
+            raise Unsupported("subpop() needs [varname] [if exp]")
+        return f"_subpop_masks({', '.join(args)})"
 
     def _weight_code(self, weight_text):
         if not weight_text:
@@ -4439,6 +4483,9 @@ class Translator:
             kwargs.append(f"sample_mask=({mask})")
         if _svy_on:
             kwargs.append("svy=True")
+            subpop_code = getattr(self, "_svy_subpop", None)
+            if subpop_code:
+                kwargs.append(f"svy_subpop=({subpop_code})")
         if xtre:
             if wpy:
                 raise Unsupported("weighted xtreg, re is not supported")

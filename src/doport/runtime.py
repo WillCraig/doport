@@ -2503,6 +2503,10 @@ def _e_from(res):
     if res.get("r2") is not None:
         out["r2"] = res.get("r2")
         out["R2"] = res.get("r2")
+    if res.get("subpop_nobs") is not None:
+        out["N_sub"] = res.get("subpop_nobs")
+        out["N_subpsu"] = res.get("subpop_npsu")
+        out["N_subpop"] = res.get("subpop_size")
     out.update(res.get("scalars") or {})
     out.update(res.get("locals") or {})
     return out
@@ -2973,7 +2977,48 @@ def _svy_linearized(scores, bread, sub):
     return bread @ meat @ bread, df_r
 
 
-def _fit_model(yvar, specs, family="ols", fe_vars=(), cluster_var=None, vce="unadjusted", weights=None, weight_type=None, add_const=True, panel_var=None, level=95, offset=None, sample_mask=None, irr=False, or_display=False, cluster_vars=None, svy=False):
+def _subpop_masks(var=None, cond=None):
+    """Boolean masks (status_ok, in_subpop) for svy, subpop([var] [if exp])."""
+    d = _df()
+    n = len(d)
+    status_ok = np.ones(n, dtype=bool)
+    in_pop = np.ones(n, dtype=bool)
+    if var is not None:
+        col = d[var]
+        if col.dtype == bool:
+            num = col.astype(float)
+        else:
+            num = pd.to_numeric(col, errors="coerce")
+            if num.isna().all() and col.notna().any():
+                raise RuntimeError("subpop() varname must be numeric")
+        miss = num.isna().to_numpy()
+        status_ok &= ~miss
+        in_pop &= (~miss) & (num.fillna(0.0).to_numpy(dtype=float) != 0)
+    if cond is not None:
+        if isinstance(cond, pd.Series):
+            s = cond.reindex(d.index) if not cond.index.equals(d.index) else cond
+        elif isinstance(cond, (np.ndarray, list, tuple)):
+            arr = np.asarray(cond)
+            if arr.ndim == 0:
+                s = pd.Series(np.repeat(arr.item(), n), index=d.index)
+            elif len(arr) == n:
+                s = pd.Series(arr, index=d.index)
+            else:
+                raise RuntimeError("subpop() condition length does not match the data")
+        else:
+            s = pd.Series(np.repeat(cond, n), index=d.index)
+        miss = s.isna().to_numpy()
+        if s.dtype == bool:
+            truth = s.fillna(False).to_numpy(dtype=bool)
+        else:
+            num = pd.to_numeric(s, errors="coerce")
+            truth = (~num.isna()) & (num.fillna(0.0).to_numpy(dtype=float) != 0)
+        status_ok &= ~miss
+        in_pop &= truth
+    return status_ok, in_pop
+
+
+def _fit_model(yvar, specs, family="ols", fe_vars=(), cluster_var=None, vce="unadjusted", weights=None, weight_type=None, add_const=True, panel_var=None, level=95, offset=None, sample_mask=None, irr=False, or_display=False, cluster_vars=None, svy=False, svy_subpop=None):
     d = _df()
     specs = list(specs)
     fe_vars = list(fe_vars)
@@ -2983,29 +3028,86 @@ def _fit_model(yvar, specs, family="ols", fe_vars=(), cluster_var=None, vce="una
     if len(clusters) > 1 and family != "ols":
         raise RuntimeError("multi-way clustering is only supported for linear models in doport v1")
     _svy_wname = None
+    _svy_design_vars = []
     if svy:
         if not _svy_design:
             raise RuntimeError("svy: no survey design has been set (run svyset first)")
         _svy_wname = _svy_design.get("weight")
+        for _k in ("weight", "strata", "psu", "fpc"):
+            _nm = _svy_design.get(_k)
+            if _nm and _nm not in _svy_design_vars:
+                _svy_design_vars.append(_nm)
     needed = [yvar] + _spec_vars(specs) + fe_vars
     for _cv in clusters:
         if _cv not in needed:
             needed.append(_cv)
-    mask = pd.Series(True, index=d.index)
+    model_mask = pd.Series(True, index=d.index)
     for c in needed:
-        mask &= d[c].notna()
+        model_mask &= d[c].notna()
+    sample_ok = pd.Series(True, index=d.index)
+    wser = None
     if weights is not None:
         wser = weights if isinstance(weights, pd.Series) else pd.Series(np.asarray(weights, dtype=float), index=d.index)
-        mask &= pd.to_numeric(wser, errors="coerce").notna()
-    else:
-        wser = None
+        sample_ok &= pd.to_numeric(wser, errors="coerce").notna()
     if sample_mask is not None:
         sm_arr = np.asarray(sample_mask, dtype=bool)
         if len(sm_arr) == len(d):
-            mask &= pd.Series(sm_arr, index=d.index)
-    if svy and _svy_wname:
-        mask &= pd.to_numeric(d[_svy_wname], errors="coerce").notna()
-    sub = d.loc[mask].copy()
+            sample_ok &= pd.Series(sm_arr, index=d.index)
+    _svy_subpop_mode = False
+    design_sub = None
+    _subpop_fit_in_design = None
+    _subpop_nobs = None
+    _subpop_npsu = None
+    _subpop_size = None
+    if svy:
+        svy_design_ok = pd.Series(True, index=d.index)
+        for _nm in _svy_design_vars:
+            if _nm == _svy_wname or _nm == _svy_design.get("fpc"):
+                svy_design_ok &= pd.to_numeric(d[_nm], errors="coerce").notna()
+            else:
+                svy_design_ok &= d[_nm].notna()
+        if svy_subpop is not None:
+            _svy_subpop_mode = True
+            status_ok, in_pop = svy_subpop
+            if len(np.asarray(status_ok)) != len(d) or len(np.asarray(in_pop)) != len(d):
+                raise RuntimeError("subpop() mask length does not match the data")
+            status_ok = pd.Series(np.asarray(status_ok, dtype=bool), index=d.index)
+            in_pop = pd.Series(np.asarray(in_pop, dtype=bool), index=d.index)
+            design_mask = sample_ok & svy_design_ok & status_ok
+            fit_mask = design_mask & in_pop & model_mask
+            est_mask = design_mask & ((~in_pop) | model_mask)
+            strata_name = _svy_design.get("strata")
+            if strata_name:
+                fit_strata = set(d.loc[fit_mask, strata_name].dropna().unique().tolist())
+                est_mask = est_mask & d[strata_name].isin(fit_strata)
+            if not fit_mask.any():
+                raise RuntimeError("svy, subpop(): subpopulation has no observations in the estimation sample")
+            design_sub = d.loc[est_mask].copy()
+            sub = d.loc[fit_mask].copy()
+            _subpop_fit_in_design = fit_mask.to_numpy(dtype=bool)[est_mask.to_numpy(dtype=bool)]
+            _subpop_nobs = int(fit_mask.sum())
+            if _svy_design.get("psu"):
+                if strata_name:
+                    _subpop_npsu = int(
+                        sum(
+                            d.loc[fit_mask & (d[strata_name] == _h), _svy_design["psu"]].nunique(dropna=True)
+                            for _h in d.loc[fit_mask, strata_name].dropna().unique()
+                        )
+                    )
+                else:
+                    _subpop_npsu = int(d.loc[fit_mask, _svy_design["psu"]].nunique(dropna=True))
+            else:
+                _subpop_npsu = int(fit_mask.sum())
+            if _svy_wname:
+                _subpop_size = float(pd.to_numeric(d.loc[fit_mask, _svy_wname], errors="coerce").sum())
+            else:
+                _subpop_size = float(_subpop_nobs)
+        else:
+            mask = model_mask & sample_ok & svy_design_ok
+            sub = d.loc[mask].copy()
+    else:
+        mask = model_mask & sample_ok
+        sub = d.loc[mask].copy()
     levels_store: dict = {}
     X, names, levels_store = _expand_terms(sub, specs, levels_store)
     y = pd.to_numeric(sub[yvar], errors="coerce")
@@ -3283,7 +3385,12 @@ def _fit_model(yvar, specs, family="ols", fe_vars=(), cluster_var=None, vce="una
             _scores = _X * (_w * (_yv - _mu))[:, None]
         else:
             raise RuntimeError(f"svy: linearized VCE is not implemented for family {family}")
-        _V, _df_r = _svy_linearized(_scores, _bread, sub)
+        if _svy_subpop_mode:
+            _scores_full = np.zeros((len(design_sub), _scores.shape[1]))
+            _scores_full[_subpop_fit_in_design] = _scores
+            _V, _df_r = _svy_linearized(_scores_full, _bread, design_sub)
+        else:
+            _V, _df_r = _svy_linearized(_scores, _bread, sub)
         cov_all = pd.DataFrame(_V, index=keep_names, columns=keep_names)
         bse_all = pd.Series(np.sqrt(np.maximum(np.diag(_V), 0.0)), index=keep_names)
         bse_all = bse_all.where(~np.isnan(np.diag(_V)), np.nan)
@@ -3328,7 +3435,7 @@ def _fit_model(yvar, specs, family="ols", fe_vars=(), cluster_var=None, vce="una
         "tvalues": t_all.reindex(ordered),
         "cov": cov_all.reindex(index=ordered, columns=ordered),
         "all_params": params_all,
-        "nobs": int(len(sub)),
+        "nobs": int(len(design_sub)) if _svy_subpop_mode else int(len(sub)),
         "df_resid": df_resid,
         "r2": r2,
         "family": family,
@@ -3361,6 +3468,10 @@ def _fit_model(yvar, specs, family="ols", fe_vars=(), cluster_var=None, vce="una
         "or": bool(or_display),
         "llr_df": float(len([nm for nm in ordered if nm != "_cons" and not nm.startswith("/cut")])),
     }
+    if _svy_subpop_mode:
+        res["subpop_nobs"] = _subpop_nobs
+        res["subpop_npsu"] = _subpop_npsu
+        res["subpop_size"] = _subpop_size
     globals()["_last"] = res
     globals()["_estimates"]["__last__"] = res
     globals()["_e"] = _e_from(res)
@@ -4754,6 +4865,10 @@ def _print_est(res):
     labels = {"ols": "reg", "logit": "logit", "probit": "probit", "poisson": "poisson", "ologit": "ologit", "nbreg": "nbreg"}
     print(labels.get(fam, fam))
     print(f"Number of obs = {res['nobs']}")
+    if res.get("subpop_nobs") is not None:
+        print(f"Subpop. no. obs = {res['subpop_nobs']}")
+        print(f"Subpop. no. PSUs = {res['subpop_npsu']}")
+        print(f"Subpop. size = {_fmt_num(res['subpop_size'])}")
     if res.get("wald") is not None and res["wald"] == res["wald"]:
         print(
             f"Wald chi2({res.get('wald_df', 0):.0f}) = {_fmt_num(res['wald'])} "
