@@ -318,40 +318,52 @@ class Translator:
             raise Unsupported(f"program call nesting too deep at '{name}' (recursion?)")
         prog = self.programs[name]
         args = self._split_call_args(rest)
-        saved = dict(self.locals)
+        saved_locals = dict(self.locals)
+        globals_before = set(self.globals)
+        # Stata programs have their own local-macro namespace: the callee
+        # starts with a fresh frame holding only `0`, the positional args,
+        # `args` names, and `syntax` names. Caller locals are invisible
+        # while the body is translated, and callee locals must not leak
+        # back out (literal or runtime `_M` values alike).
+        frame: dict[str, tuple[str, str]] = {"0": ("str", rest.strip())}
+        for i, a in enumerate(args):
+            frame[str(i + 1)] = ("str", a)
+        for i, nm in enumerate(prog["argnames"]):
+            frame[nm] = ("str", args[i] if i < len(args) else "")
+        syn = prog.get("syntax")
+        if syn:
+            if syn["name"] == "name":
+                frame["name"] = ("str", args[0] if args else "")
+            else:
+                frame[syn["name"]] = ("str", " ".join(args))
+        self.locals = frame
+        self._program_depth += 1
         try:
-            for k in list(self.locals):
-                if k.isdigit() or k in prog["argnames"]:
-                    del self.locals[k]
-            self.locals["0"] = ("str", rest.strip())
-            for i, a in enumerate(args):
-                self.locals[str(i + 1)] = ("str", a)
-            for i, nm in enumerate(prog["argnames"]):
-                self.locals[nm] = ("str", args[i] if i < len(args) else "")
-            syn = prog.get("syntax")
-            if syn:
-                if syn["name"] == "name":
-                    self.locals["name"] = ("str", args[0] if args else "")
-                else:
-                    self.locals[syn["name"]] = ("str", " ".join(args))
-            self._program_depth += 1
-            try:
-                lines, _ = self._stmts_raw(prog["body"])
-            finally:
-                self._program_depth -= 1
+            lines, _ = self._stmts_raw(prog["body"])
+            callee_keys = set(self.locals)
         finally:
-            self.locals = saved
+            self._program_depth -= 1
+            self.locals = saved_locals
         out = [f"# program {name} {' '.join(args)} (inlined)".rstrip()]
-        if saved:
-            self._sentinel_n += 1
-            sv = f"_Msv{self._sentinel_n}"
-            keys = sorted(saved)
-            out.append(f"{sv} = {{k: _M[k] for k in {keys!r} if k in _M}}")
-            out.extend(lines)
-            kv = f"_Mk{self._sentinel_n}"
-            out.append(f"for {kv} in {keys!r}: _M[{kv}] = {sv}[{kv}] if {kv} in {sv} else _M.pop({kv}, None)")
-            return out
-        return out + lines
+        # Runtime frame: hide caller-local `_M` values for the duration of
+        # the call and remove callee-local values afterwards. Names that
+        # are globals (before or after the body) stay visible/persistent,
+        # since globals modified inside a program persist in Stata.
+        frame_keys = sorted((set(saved_locals) | callee_keys) - globals_before - set(self.globals))
+        if not frame_keys:
+            return out + lines
+        self._sentinel_n += 1
+        sv = f"_Msv{self._sentinel_n}"
+        kv = f"_Mk{self._sentinel_n}"
+        out.append(f"{sv} = {{k: _M[k] for k in {frame_keys!r} if k in _M}}")
+        out.append(f"for {kv} in {frame_keys!r}: _M.pop({kv}, None)")
+        out.append("try:")
+        out.extend(self._indent(lines or ["pass"]))
+        out.append("finally:")
+        out.append(f"    for {kv} in {frame_keys!r}:")
+        out.append(f"        if {kv} in {sv}: _M[{kv}] = {sv}[{kv}]")
+        out.append(f"        else: _M.pop({kv}, None)")
+        return out
 
     def _unverified_lines(self, stmt: Statement, reason: str) -> list[str]:
         original = stmt.original()
@@ -6048,6 +6060,9 @@ class Translator:
             raise Unsupported("program needs a subcommand")
         sub = words[0].lower()
         if sub == "drop":
+            if [w.lower() for w in words[1:]] == ["_all"]:
+                self.programs.clear()
+                return ["pass"]
             for nm in words[1:]:
                 self.programs.pop(nm.lower(), None)
             return ["pass"]
