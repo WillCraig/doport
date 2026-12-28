@@ -8,11 +8,19 @@ Scoring method (also documented in README):
   ``r(nnn);`` return codes are skipped. Numbers with thousands separators
   (``1,234``) are parsed as one number.
 * Numbers are extracted from everything the translated script prints.
-* A Stata number is *matched* if an unused Python number lies within
-  ``abs_tol + rel_tol * |stata|`` (defaults: abs 1.5e-3, rel 1e-3). Matching
-  is greedy in log order, choosing the closest available Python number.
-* Score = matched / total Stata numbers. Unmatched Stata numbers are
-  reported with their log line for a per-number report.
+* A Stata number is *matched* if an unused Python number agrees with it
+  at the precision both sides printed: the tolerance is half a unit in
+  the last printed digit of each side (their rounding errors) plus one
+  unit in the coarser side's last digit. A translation that differs
+  only beyond the printed digits therefore matches, while one that is
+  wrong inside the printed digits does not -- the flat tolerance cannot
+  launder it. (Callers that pass bare floats with no printed form fall
+  back to ``abs_tol + rel_tol * |stata|``, defaults abs 1.5e-3, rel
+  1e-3.) Matching is greedy in log order, choosing the closest
+  available Python number.
+* Score = matched / total Stata numbers, with a breakdown of how the
+  matches were made (exact / printed-precision / flat-tolerance).
+  Unmatched Stata numbers are reported with their log line.
 """
 
 from __future__ import annotations
@@ -40,6 +48,31 @@ class NumberHit:
     value: float
     line_no: int
     line: str
+    raw: str = ""  # the number as printed, for printed-precision matching
+
+
+def printed_ulp(raw: str) -> float | None:
+    """Place value of the last printed digit of ``raw`` (``1.2340`` -> 1e-4).
+
+    Returns ``None`` when no printed form is known. Scientific notation
+    shifts the place value by its exponent (``1.23e+05`` -> 1000).
+    """
+    if not raw:
+        return None
+    s = raw.replace(",", "").strip().lstrip("+-")
+    exp = 0
+    if "e" in s or "E" in s:
+        s, _, e = s.replace("E", "e").partition("e")
+        try:
+            exp = int(e)
+        except ValueError:
+            return None
+    if "." in s:
+        decimals = len(s.split(".", 1)[1])
+        return 10.0 ** (exp - decimals)
+    if s.isdigit():
+        return 10.0**exp
+    return None
 
 
 @dataclass
@@ -52,6 +85,10 @@ class PairResult:
     unverified: int = 0
     error: str | None = None
     returncode: int | None = None
+    # How the matches were made (sums to ``matched`` when matching ran).
+    exact: int = 0
+    printed: int = 0
+    tolerance: int = 0
 
     @property
     def score(self) -> float:
@@ -76,6 +113,18 @@ class CheckReport:
         return sum(p.unverified for p in self.pairs)
 
     @property
+    def exact(self) -> int:
+        return sum(p.exact for p in self.pairs)
+
+    @property
+    def printed(self) -> int:
+        return sum(p.printed for p in self.pairs)
+
+    @property
+    def tolerance(self) -> int:
+        return sum(p.tolerance for p in self.pairs)
+
+    @property
     def score(self) -> float:
         return self.matched / self.total if self.total else 1.0
 
@@ -96,6 +145,10 @@ class CheckReport:
             f"TOTAL: matched {self.matched}/{self.total} ({self.score:.1%}), "
             f"unverified lines: {self.unverified}"
         )
+        lines.append(
+            f"  breakdown: exact {self.exact}, printed-precision {self.printed}, "
+            f"tolerance {self.tolerance}, mismatched {self.total - self.matched}"
+        )
         for note in self.notes:
             lines.append(f"note: {note}")
         return lines
@@ -106,12 +159,18 @@ class CheckReport:
             "total": self.total,
             "score": self.score,
             "unverified": self.unverified,
+            "exact": self.exact,
+            "printed": self.printed,
+            "tolerance": self.tolerance,
             "pairs": [
                 {
                     "do_file": p.do_file,
                     "log_file": p.log_file,
                     "matched": p.matched,
                     "total": p.total,
+                    "exact": p.exact,
+                    "printed": p.printed,
+                    "tolerance": p.tolerance,
                     "unverified": p.unverified,
                     "error": p.error,
                     "returncode": p.returncode,
@@ -159,28 +218,59 @@ def extract_numbers(text: str, *, from_log: bool = True) -> list[NumberHit]:
                 value = float(raw.replace(",", ""))
             except ValueError:
                 continue
-            hits.append(NumberHit(value, lineno, line))
+            hits.append(NumberHit(value, lineno, line, raw))
     return hits
 
 
-def match_numbers(log_hits: list[NumberHit], py_values: list[float], abs_tol=1.5e-3, rel_tol=1e-3):
-    """Greedy closest-match. Returns (matched, unmatched_hits)."""
+def _pair_tolerance(hit: NumberHit, cand, abs_tol: float, rel_tol: float):
+    """Tolerance for one log/Python pair, and how a match would count.
+
+    When both printed forms are known, the tolerance is the two sides'
+    rounding errors (half a last-digit unit each) plus one coarser-side
+    last-digit unit. Otherwise it is the flat ``abs/rel`` tolerance.
+    """
+    log_ulp = printed_ulp(hit.raw)
+    py_ulp = printed_ulp(cand.raw) if isinstance(cand, NumberHit) else None
+    if log_ulp is not None and py_ulp is not None:
+        return 0.5 * log_ulp + 0.5 * py_ulp + max(log_ulp, py_ulp), "printed"
+    return abs_tol + rel_tol * abs(hit.value), "tolerance"
+
+
+def match_numbers_detailed(log_hits: list[NumberHit], py_values: list, abs_tol=1.5e-3, rel_tol=1e-3):
+    """Greedy closest-match with a per-match classification.
+
+    ``py_values`` may hold floats or :class:`NumberHit` objects (the
+    latter carry their printed form, enabling printed-precision
+    matching). Returns ``(matched, unmatched_hits, counts)`` where
+    ``counts`` maps ``exact``/``printed``/``tolerance`` to how many
+    matches were made each way.
+    """
     available = list(py_values)
     unmatched: list[NumberHit] = []
+    counts = {"exact": 0, "printed": 0, "tolerance": 0}
     matched = 0
     for hit in log_hits:
-        tol = abs_tol + rel_tol * abs(hit.value)
         best_i = None
         best_d = None
-        for i, v in enumerate(available):
+        best_kind = None
+        for i, cand in enumerate(available):
+            v = cand.value if isinstance(cand, NumberHit) else cand
             d = abs(v - hit.value)
+            tol, kind = _pair_tolerance(hit, cand, abs_tol, rel_tol)
             if d <= tol and (best_d is None or d < best_d):
-                best_i, best_d = i, d
+                best_i, best_d, best_kind = i, d, kind
         if best_i is None:
             unmatched.append(hit)
         else:
             matched += 1
+            counts["exact" if best_d == 0 else best_kind] += 1
             available.pop(best_i)
+    return matched, unmatched, counts
+
+
+def match_numbers(log_hits: list[NumberHit], py_values: list, abs_tol=1.5e-3, rel_tol=1e-3):
+    """Greedy closest-match. Returns (matched, unmatched_hits)."""
+    matched, unmatched, _ = match_numbers_detailed(log_hits, py_values, abs_tol, rel_tol)
     return matched, unmatched
 
 
@@ -239,8 +329,8 @@ def check_package(
             result, stdout, stderr, rc, err = _run_translation(do, do.parent, timeout)
             log_text = log.read_text(encoding="utf-8", errors="replace")
             hits = extract_numbers(log_text, from_log=True)
-            py_vals = [h.value for h in extract_numbers(stdout, from_log=False)]
-            matched, unmatched = match_numbers(hits, py_vals, abs_tol, rel_tol)
+            py_hits = extract_numbers(stdout, from_log=False)
+            matched, unmatched, counts = match_numbers_detailed(hits, py_hits, abs_tol, rel_tol)
             pr = PairResult(
                 do_file=str(do),
                 log_file=str(log),
@@ -249,6 +339,9 @@ def check_package(
                 unmatched=unmatched,
                 unverified=result.unverified_count,
                 returncode=rc,
+                exact=counts["exact"],
+                printed=counts["printed"],
+                tolerance=counts["tolerance"],
             )
             if err:
                 pr.error = err
@@ -268,18 +361,18 @@ def check_package(
     all_hits: list[NumberHit] = []
     for log in log_files:
         all_hits.extend(extract_numbers(log.read_text(encoding="utf-8", errors="replace"), from_log=True))
-    all_py: list[float] = []
+    all_py: list[NumberHit] = []
     total_unverified = 0
     errors = []
     for do in do_files:
         result, stdout, stderr, rc, err = _run_translation(do, do.parent, timeout)
         total_unverified += result.unverified_count
-        all_py.extend(h.value for h in extract_numbers(stdout, from_log=False))
+        all_py.extend(extract_numbers(stdout, from_log=False))
         if err:
             errors.append(f"{do}: {err}")
         elif rc not in (0, None):
             errors.append(f"{do}: exit code {rc}")
-    matched, unmatched = match_numbers(all_hits, all_py, abs_tol, rel_tol)
+    matched, unmatched, counts = match_numbers_detailed(all_hits, all_py, abs_tol, rel_tol)
     pr = PairResult(
         do_file="(aggregate: all .do files)",
         log_file="(aggregate: all logs)",
@@ -287,6 +380,9 @@ def check_package(
         total=len(all_hits),
         unmatched=unmatched,
         unverified=total_unverified,
+        exact=counts["exact"],
+        printed=counts["printed"],
+        tolerance=counts["tolerance"],
     )
     if errors:
         pr.error = "; ".join(errors)
