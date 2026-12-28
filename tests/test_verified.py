@@ -12,6 +12,7 @@ implemented, forcing the fixture status + README checklist to be updated in that
 import contextlib
 import io
 import os
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -36,8 +37,11 @@ def _load_fixtures():
 def _download(url: str, dest: Path) -> Path:
     if not dest.exists() or dest.stat().st_size == 0:
         req = urllib.request.Request(url, headers=USER_AGENT)
-        with urllib.request.urlopen(req, timeout=120) as resp:  # noqa: S310 - fixed cited URLs
-            dest.write_bytes(resp.read())
+        try:
+            with urllib.request.urlopen(req, timeout=120) as resp:  # noqa: S310 - fixed cited URLs
+                dest.write_bytes(resp.read())
+        except (urllib.error.URLError, OSError, TimeoutError) as exc:
+            pytest.skip(f"verified fixture dataset unavailable (download failed for {url}): {exc}")
     return dest
 
 
@@ -123,3 +127,14 @@ def test_verified_fixture(fixture, download_dir, tmp_path):
         f"{fixture['name']}: {result.unverified_count} unverified statement(s)"
     )
     _assert_expected(fixture, stdout)
+
+
+def test_download_unavailable_skips(tmp_path, monkeypatch):
+    def boom(*_args, **_kwargs):
+        raise urllib.error.HTTPError("https://example.invalid/data", 403, "Forbidden", None, None)
+
+    monkeypatch.setattr(urllib.request, "urlopen", boom)
+    with pytest.raises(pytest.skip.Exception) as exc:
+        _download("https://example.invalid/data", tmp_path / "data.bin")
+    assert "https://example.invalid/data" in str(exc.value)
+    assert "403" in str(exc.value)
