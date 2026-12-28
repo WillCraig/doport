@@ -458,7 +458,7 @@ class Translator:
                 subpop_code = self._svy_subpop_code(str(raw))
             cmd_word = rest.split()[0].lower() if rest.split() else ""
             cmd_word = ALIASES.get(cmd_word, cmd_word)
-            if cmd_word not in ("reg", "regress", "logit", "logistic", "probit", "poisson"):
+            if cmd_word not in ("reg", "regress", "logit", "logistic", "probit", "poisson", "mean"):
                 raise Unsupported(f"svy: prefix is not supported for '{cmd_word}' in v1")
             prev_subpop = getattr(self, "_svy_subpop", None)
             self._svy_active = getattr(self, "_svy_active", 0) + 1
@@ -4925,9 +4925,44 @@ class Translator:
             f"singleunit={singleunit!r})"
         ]
 
+    def cmd_mean(self, text, toks, stmt):
+        body, options = self._body_and_options(text, toks)
+        self._check_options(options, {"level"})
+        level = 95
+        if "level" in options:
+            try:
+                level = float(str(options["level"]).strip())
+            except ValueError:
+                raise Unsupported("level() must be a number")
+        qual = self._split_qualifiers(body)
+        if qual["weight"]:
+            raise Unsupported("mean with weights is not supported (use svy: mean for survey weights)")
+        vars_ = self._var_tokens(qual["main"]) if qual["main"] else []
+        if not vars_:
+            raise Unsupported("mean needs a varlist")
+        for v in vars_:
+            self._require_plain_var(v)
+        if len(set(vars_)) != len(vars_):
+            raise Unsupported("mean varlist repeats a variable")
+        mask = self._mask_code(qual)
+        kwargs = [f"level={level!r}"]
+        if mask:
+            kwargs.append(f"sample_mask=({mask})")
+        if getattr(self, "_svy_active", 0) > 0:
+            kwargs.append("svy=True")
+            subpop_code = getattr(self, "_svy_subpop", None)
+            if subpop_code:
+                kwargs.append(f"svy_subpop=({subpop_code})")
+        self.last_specs = []
+        self.last_fe_vars = []
+        self._last_family = "mean"
+        return [f"_last = _fit_mean({vars_!r}, {', '.join(kwargs)})", "_print_est(_last)"]
+
     def cmd_predict(self, text, toks, stmt):
         if self._last_family == "mlogit":
             raise Unsupported("predict after mlogit is not supported")
+        if self._last_family == "mean":
+            raise Unsupported("predict after mean is not supported")
         body, options = self._body_and_options(text, toks)
         self._check_options(options, {"xb", "pr", "probability", "residuals", "mu", "score", "outcome", "default", "stdp", "se", "n", "at", "replace"})
         if "score" in options or "stdp" in options or "se" in options or "at" in options:
