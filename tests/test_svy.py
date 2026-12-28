@@ -171,10 +171,15 @@ def test_svy_gates(tmp_path):
     src = 'use "in.dta", clear\nsvyset psu [pweight=w], strata(str)\nsvy: reg y x [pw=w]\n'
     _, _, res = exec_do(tmp_path, src, dataframes={"in.dta": df})
     assert res.unverified_count >= 1
-    # subpop option:
-    src = 'use "in.dta", clear\nsvyset psu [pweight=w], strata(str)\nsvy, subpop(x): reg y x\n'
+    # unsupported svy option:
+    src = 'use "in.dta", clear\nsvyset psu [pweight=w], strata(str)\nsvy, dof(10): reg y x\n'
     _, _, res = exec_do(tmp_path, src, dataframes={"in.dta": df})
     assert res.unverified_count >= 1
+    # malformed subpop specs:
+    for spec in ("subpop()", "subpop(x if)", "subpop(x == 1)"):
+        src = f'use "in.dta", clear\nsvyset psu [pweight=w], strata(str)\nsvy, {spec}: reg y x\n'
+        _, _, res = exec_do(tmp_path, src, dataframes={"in.dta": df})
+        assert res.unverified_count >= 1, spec
     # multi-stage svyset (no svy: command after it, so execution completes):
     src = 'use "in.dta", clear\nsvyset psu [pweight=w], strata(str) || x\n'
     _, _, res = exec_do(tmp_path, src, dataframes={"in.dta": df})
@@ -183,3 +188,201 @@ def test_svy_gates(tmp_path):
     src = 'use "in.dta", clear\nsvy: reg y x\n'
     with pytest.raises(RuntimeError, match="svyset"):
         exec_do(tmp_path, src, dataframes={"in.dta": df})
+
+
+def _subpop_df(seed=7):
+    df = _design_df(seed=seed, strata_ids=(1, 2), psus=(1, 2, 3, 4), per=8)
+    rng = np.random.default_rng(seed + 100)
+    df["S"] = np.where(rng.random(len(df)) < 0.65, 1.0, 0.0)
+    # guarantee members in both strata; leave PSU 4 of stratum 1 with no
+    # subpopulation observations (still counts in the default design df)
+    df.loc[(df["str"] == 1) & (df["psu"] == 1), "S"] = 1.0
+    df.loc[(df["str"] == 2) & (df["psu"] == 1), "S"] = 1.0
+    df.loc[(df["str"] == 1) & (df["psu"] == 4), "S"] = 0.0
+    outside = df["S"] == 0
+    # missing outcome/regressor outside the subpopulation: the whole design
+    # row stays in the estimation sample (zero score), per [SVY] subpop()
+    df.loc[outside & (df["str"] == 1) & (df["psu"] == 1), "y"] = np.nan
+    df.loc[outside & (df["str"] == 2) & (df["psu"] == 2), "x"] = np.nan
+    # missing model value inside the subpopulation: dropped from estimation
+    in_pop = df["S"] == 1
+    idx_in = df.index[in_pop & (df["str"] == 1) & (df["psu"] == 2)][0]
+    df.loc[idx_in, "y"] = np.nan
+    # uncertain subpopulation status (missing varname): dropped entirely
+    idx_miss = df.index[(df["str"] == 2) & (df["psu"] == 2)][0]
+    df.loc[idx_miss, "S"] = np.nan
+    return df
+
+
+def _subpop_oracle_reg(df, y="y", x="x", sub="S", weight="w", strata="str", psu="psu"):
+    """Independent numpy oracle for svy, subpop(): fit on subpop rows, linearize
+    over the full estimation sample with zero scores outside the subpopulation."""
+    design_ok = df[weight].notna() & df[strata].notna() & df[psu].notna()
+    status_ok = df[sub].notna()
+    in_pop = status_ok & (df[sub] != 0)
+    model_ok = df[y].notna() & df[x].notna()
+    design_mask = design_ok & status_ok
+    fit_mask = design_mask & in_pop & model_ok
+    est_mask = design_mask & ((~in_pop) | model_ok)
+    strata_with = set(df.loc[fit_mask, strata].dropna())
+    fit_mask = fit_mask & df[strata].isin(strata_with)
+    est_mask = est_mask & df[strata].isin(strata_with)
+    est_df = df.loc[est_mask].reset_index(drop=True)
+    fit_pos = fit_mask.loc[est_mask].to_numpy(dtype=bool)
+    Xf = np.column_stack([df.loc[fit_mask, x].to_numpy(float), np.ones(int(fit_mask.sum()))])
+    yf = df.loc[fit_mask, y].to_numpy(float)
+    wf = df.loc[fit_mask, weight].to_numpy(float)
+    bread = np.linalg.inv(Xf.T @ (Xf * wf[:, None]))
+    beta = bread @ (Xf * wf[:, None]).T @ yf
+    ef = yf - Xf @ beta
+    scores = np.zeros((len(est_df), 2))
+    scores[fit_pos] = Xf * (wf * ef)[:, None]
+    V = _lin_vce(scores, bread, est_df, strata=strata, psu=psu)
+    n_psu = sum(est_df.loc[est_df[strata] == h, psu].nunique() for h in est_df[strata].unique())
+    subpop_npsu = sum(
+        df.loc[fit_mask & (df[strata] == h), psu].nunique() for h in df.loc[est_mask, strata].unique()
+    )
+    return {
+        "beta": beta,
+        "se": np.sqrt(np.diag(V)),
+        "n_est": int(est_mask.sum()),
+        "n_sub": int(fit_mask.sum()),
+        "df_r": float(n_psu - est_df[strata].nunique()),
+        "subpop_npsu": int(subpop_npsu),
+        "subpop_size": float(wf.sum()),
+    }
+
+
+def test_svy_subpop_var_full_design(tmp_path):
+    df = _subpop_df()
+    gt = _subpop_oracle_reg(df)
+    src = (
+        'use "in.dta", clear\n'
+        "svyset psu [pweight=w], strata(str)\n"
+        "svy, subpop(S): reg y x\n"
+        "local nsub = e(N_sub)\n"
+        "local npsu = e(N_subpsu)\n"
+    )
+    ns, _, res = exec_do(tmp_path, src, dataframes={"in.dta": df})
+    assert res.unverified_count == 0
+    r = ns["_last"]
+    assert r["params"]["x"] == pytest.approx(gt["beta"][0], rel=1e-8)
+    assert r["params"]["_cons"] == pytest.approx(gt["beta"][1], rel=1e-8)
+    assert r["bse"]["x"] == pytest.approx(gt["se"][0], rel=1e-8)
+    assert r["bse"]["_cons"] == pytest.approx(gt["se"][1], rel=1e-8)
+    assert r["nobs"] == gt["n_est"]
+    assert r["subpop_nobs"] == gt["n_sub"]
+    assert r["subpop_npsu"] == gt["subpop_npsu"]
+    assert r["subpop_size"] == pytest.approx(gt["subpop_size"])
+    assert r["df_resid"] == gt["df_r"]
+    assert ns["_e"]["N_sub"] == gt["n_sub"]
+    assert ns["_e"]["N_subpsu"] == gt["subpop_npsu"]
+
+    # The full-design SE must differ from restricting the sample to subpop rows
+    fit_mask = df["S"].notna() & (df["S"] != 0) & df["y"].notna() & df["x"].notna()
+    sub = df.loc[fit_mask].reset_index(drop=True)
+    X = np.column_stack([sub["x"].to_numpy(float), np.ones(len(sub))])
+    w = sub["w"].to_numpy(float)
+    bread = np.linalg.inv(X.T @ (X * w[:, None]))
+    beta = bread @ (X * w[:, None]).T @ sub["y"].to_numpy(float)
+    e = sub["y"].to_numpy(float) - X @ beta
+    V_naive = _lin_vce(X * (w * e)[:, None], bread, sub)
+    assert not np.isclose(gt["se"][0], np.sqrt(V_naive[0, 0]), rtol=1e-3)
+
+
+def test_svy_subpop_if_omits_empty_stratum(tmp_path):
+    df = _design_df(seed=5)
+    df["grp"] = 0.0
+    df.loc[(df["str"] == 1) & (df["psu"] <= 2), "grp"] = 4.0
+    gt_df = df.copy()
+    gt_df["S"] = (df["grp"] == 4).astype(float)
+    gt = _subpop_oracle_reg(gt_df)
+    assert gt["df_r"] == 4 - 1  # 4 PSUs in stratum 1, stratum 2 has no subpop
+    src = (
+        'use "in.dta", clear\n'
+        "svyset psu [pweight=w], strata(str)\n"
+        "svy, subpop(if grp == 4): reg y x\n"
+    )
+    ns, _, res = exec_do(tmp_path, src, dataframes={"in.dta": df})
+    assert res.unverified_count == 0
+    r = ns["_last"]
+    assert r["params"]["x"] == pytest.approx(gt["beta"][0], rel=1e-8)
+    assert r["bse"]["x"] == pytest.approx(gt["se"][0], rel=1e-8)
+    assert r["nobs"] == gt["n_est"]
+    assert r["subpop_nobs"] == gt["n_sub"]
+    assert r["df_resid"] == gt["df_r"]
+
+
+def test_svy_subpop_if_varname_and_combined(tmp_path):
+    df = _design_df(seed=11)
+    n = len(df)
+    df["S"] = ((np.arange(n) % 3) != 0).astype(float)
+    df["flag"] = (df["x"] > 0).astype(float)
+    gt = _subpop_oracle_reg(df)
+    src = (
+        'use "in.dta", clear\n'
+        "svyset psu [pweight=w], strata(str)\n"
+        "svy, subpop(S): reg y x\n"
+        "estimates store a\n"
+        "svy, subpop(if S == 1): reg y x\n"
+        "estimates store b\n"
+    )
+    ns, _, res = exec_do(tmp_path, src, dataframes={"in.dta": df})
+    assert res.unverified_count == 0
+    for key in ("a", "b"):
+        r = ns["_estimates"][key]
+        assert r["params"]["x"] == pytest.approx(gt["beta"][0], rel=1e-8)
+        assert r["bse"]["x"] == pytest.approx(gt["se"][0], rel=1e-8)
+        assert r["nobs"] == gt["n_est"]
+        assert r["subpop_nobs"] == gt["n_sub"]
+
+    comb = df.copy()
+    comb["S"] = comb["S"] * comb["flag"]
+    gt_comb = _subpop_oracle_reg(comb)
+    src = (
+        'use "in.dta", clear\n'
+        "svyset psu [pweight=w], strata(str)\n"
+        "svy, subpop(S if flag == 1): reg y x\n"
+    )
+    ns, _, res = exec_do(tmp_path, src, dataframes={"in.dta": df})
+    assert res.unverified_count == 0
+    r = ns["_last"]
+    assert r["params"]["x"] == pytest.approx(gt_comb["beta"][0], rel=1e-8)
+    assert r["bse"]["x"] == pytest.approx(gt_comb["se"][0], rel=1e-8)
+    assert r["nobs"] == gt_comb["n_est"]
+    assert r["subpop_nobs"] == gt_comb["n_sub"]
+
+
+def test_svy_subpop_logit_full_design(tmp_path):
+    df = _design_df(seed=13, strata_ids=(1, 2), psus=(1, 2, 3, 4), per=10)
+    df["S"] = ((np.arange(len(df)) % 4) != 0).astype(float)
+    df["ybin"] = (df["y"] > 1).astype(float)
+    design_ok = df[["w", "str", "psu"]].notna().all(axis=1) & df["S"].notna()
+    in_pop = df["S"] != 0
+    model_ok = df["ybin"].notna() & df["x"].notna()
+    fit_mask = design_ok & in_pop & model_ok
+    est_mask = design_ok & ((~in_pop) | model_ok)
+    fit_pos = fit_mask.loc[est_mask].to_numpy(dtype=bool)
+    est_df = df.loc[est_mask].reset_index(drop=True)
+    Xf = np.column_stack([np.ones(int(fit_mask.sum())), df.loc[fit_mask, "x"].to_numpy(float)])
+    yf = df.loc[fit_mask, "ybin"].to_numpy(float)
+    wf = df.loc[fit_mask, "w"].to_numpy(float)
+    gl = sm.GLM(yf, Xf, family=sm.families.Binomial(), freq_weights=wf).fit(disp=0)
+    mu = gl.predict(Xf)
+    bread = np.linalg.inv(Xf.T @ (Xf * (wf * mu * (1 - mu))[:, None]))
+    scores = np.zeros((len(est_df), 2))
+    scores[fit_pos] = Xf * (wf * (yf - mu))[:, None]
+    V = _lin_vce(scores, bread, est_df)
+    src = (
+        'use "in.dta", clear\n'
+        "svyset psu [pweight=w], strata(str)\n"
+        "svy, subpop(S): logit ybin x\n"
+    )
+    ns, _, res = exec_do(tmp_path, src, dataframes={"in.dta": df})
+    assert res.unverified_count == 0
+    r = ns["_last"]
+    assert r["params"]["x"] == pytest.approx(float(gl.params[1]), rel=1e-6)
+    assert r["bse"]["x"] == pytest.approx(np.sqrt(V[1, 1]), rel=1e-5)
+    assert r["nobs"] == int(est_mask.sum())
+    assert r["subpop_nobs"] == int(fit_mask.sum())
+    assert r["df_resid"] == 8 - 2
