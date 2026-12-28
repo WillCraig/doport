@@ -3511,13 +3511,12 @@ class Translator:
         fname = m.group(1).lower()
         argstr = m.group(2).strip()
 
-        fnmap = {"coleq": "_coleq", "colfullnames": "_colfullnames", "rowfullnames": "_rowfullnames"}
-        if fname in fnmap:
-            if "__S" in argstr or not VAR_RE.match(argstr):
-                raise Unsupported(f":{fname} needs a plain matrix name")
-            py = f"{fnmap[fname]}({argstr!r})"
-            env[name] = ("py", f"_M.get({name!r}, '')")
-            return [f"_M[{name!r}] = ({py})"]
+        meta_kinds = {
+            "rownames", "colnames", "rowfullnames", "colfullnames",
+            "roweq", "coleq", "rowsof", "colsof",
+        }
+        if fname in meta_kinds:
+            return self._ext_matrix_meta(name, fname, argstr, env)
 
         if fname == "word":
             words = self._macro_words(self._ext_resolve_text(argstr))
@@ -3563,6 +3562,36 @@ class Translator:
             return self._ext_list(name, argstr, env)
 
         raise Unsupported(f"extended macro function :{fname} is not supported")
+
+    def _ext_matrix_meta(self, name: str, fname: str, argstr: str, env: dict) -> list[str]:
+        text = self._ext_resolve_text(argstr)
+        if "__S" in text:
+            raise Unsupported(f":{fname} matrix argument is dynamic")
+        src_part, quoted = text, False
+        if "," in text:
+            src_part, opt_part = text.split(",", 1)
+            if opt_part.strip().lower() != "quoted":
+                raise Unsupported(f":{fname} option not supported: {opt_part.strip()!r}")
+            quoted = True
+        src_part = src_part.strip()
+        if not src_part:
+            raise Unsupported(f":{fname} needs a matrix name")
+        if VAR_RE.fullmatch(src_part):
+            src = repr(src_part)
+        else:
+            me = re.fullmatch(r"e\(\s*([bV])\s*\)", src_part)
+            mr = re.fullmatch(r"r\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)", src_part)
+            if me:
+                src = f"_e_matrix({me.group(1)!r})"
+            elif mr:
+                src = f"_r.get({mr.group(1)!r})"
+            else:
+                raise Unsupported(f":{fname} needs a matrix name (or e(b)/e(V)/r())")
+        if quoted and fname in ("rowsof", "colsof"):
+            raise Unsupported(f":{fname} does not accept options")
+        py = f"_mat_meta({src}, {fname!r}, quoted={quoted!r})"
+        env[name] = ("py", f"_M.get({name!r}, '')")
+        return [f"_M[{name!r}] = ({py})"]
 
     def _ext_subinstr(self, name: str, argstr: str, env: dict) -> list[str]:
         m = re.match(r"(local|global)\s+([A-Za-z_][A-Za-z0-9_]*)\s*(.*)$", argstr, re.I | re.DOTALL)
@@ -3837,7 +3866,9 @@ class Translator:
             toks_list = entry[1].split()
             lines = []
             for i, nm in enumerate(names):
-                if i < len(names) - 1:
+                if len(names) == 1:
+                    val = toks_list[0] if toks_list else ""
+                elif i < len(names) - 1:
                     val = toks_list[i] if i < len(toks_list) else ""
                 else:
                     val = " ".join(toks_list[i:]) if i < len(toks_list) else ""

@@ -149,7 +149,7 @@ Unchecked items are the visible roadmap.
 - [x] `program define` / `end` (and bare `program NAME`): user programs are inlined at call sites with positional/named args; `syntax namelist`/`varlist`/`anything`/`name` and the `eclass` option supported (other syntax specs/options unsupported); `ereturn post`/`local`/`scalar` supported; `exit`/`return` unsupported
 - [x] `else` blocks (including `else if` chains)
 - [x] `while` loops (scalar condition re-evaluated each iteration; loop-carried locals/globals become runtime values, so they work in expression and string positions but not inside variable names; `continue` / `continue, break` supported inside `while` and dynamic-bounds `forvalues`)
-- [ ] Extended macro functions (partial: `: word count`, `: word #`, `: strlen`/`: ustrlen`, `: copy`, `: subinstr` with `all`/`word`/`count()`, `: list` with `uniq`/`dups`/`sort`/`rsort`/`retokenize`/`clean`/`sizeof`/`posof` and `|`/`&`/`-`/`==`/`===`/`in`, `: coleq` / `: colfullnames` / `: rowfullnames`; static inputs only, other functions unsupported)
+- [ ] Extended macro functions (partial: `: word count`, `: word #`, `: strlen`/`: ustrlen`, `: copy`, `: subinstr` with `all`/`word`/`count()`, `: list` with `uniq`/`dups`/`sort`/`rsort`/`retokenize`/`clean`/`sizeof`/`posof` and `|`/`&`/`-`/`==`/`===`/`in`, matrix metadata `: rownames`/`: colnames`/`: rowfullnames`/`: colfullnames`/`: roweq`/`: coleq`/`: rowsof`/`: colsof` with optional `, quoted` and `e(b)`/`e(V)`/`r(name)` sources; static inputs only, other functions unsupported)
 - [ ] `mata`
 
 ## Validation on real replication packages

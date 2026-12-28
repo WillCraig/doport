@@ -103,7 +103,8 @@ def test_gettoken_and_tempname(tmp_path):
         'use "in.dta", clear\n'
         'local s "alpha beta gamma"\n'
         "gettoken first rest : s\n"
-        "display \"[`first'][`rest']\"\n"
+        "gettoken only : s\n"
+        "display \"[`first'][`rest'][`only']\"\n"
         "tempname T\n"
         "capt confirm matrix `T'\n"
         "local r1 = _rc\n"
@@ -115,7 +116,7 @@ def test_gettoken_and_tempname(tmp_path):
     )
     ns, out, res = exec_do(tmp_path, src, dataframes={"in.dta": sample_df()})
     assert res.unverified_count == 0
-    assert "[alpha][beta gamma]" in out
+    assert "[alpha][beta gamma][alpha]" in out
     assert "rc=1" in out  # before creation: confirm fails under capt
     assert "rc=0" in out  # after creation: confirm succeeds
 
