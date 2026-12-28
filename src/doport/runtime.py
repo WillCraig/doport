@@ -2324,22 +2324,48 @@ def _colsof(name):
     return float(_mat_get(name)[0].shape[1])
 
 
+def _mat_split_full(full):
+    s = str(full)
+    if ":" in s:
+        eq, name = s.split(":", 1)
+    else:
+        eq, name = "", s
+    return eq, name
+
+
+def _mat_meta(src, kind, quoted=False):
+    m = _mat_get(src) if isinstance(src, str) else src
+    if m is None:
+        raise RuntimeError("matrix not found")
+    A, rn, cn = m
+    if kind == "rowsof":
+        return str(int(A.shape[0]))
+    if kind == "colsof":
+        return str(int(A.shape[1]))
+    names = [str(x) for x in (rn if kind.startswith("row") else cn)]
+    if kind.endswith("fullnames"):
+        vals = names
+    elif kind.endswith("eq"):
+        vals = [(_mat_split_full(x)[0] or "_") for x in names]
+    elif kind.endswith("names"):
+        vals = [_mat_split_full(x)[1] for x in names]
+    else:
+        raise RuntimeError(f"unsupported matrix metadata function {kind!r}")
+    if quoted:
+        vals = [f'"{v}"' for v in vals]
+    return " ".join(vals)
+
+
 def _coleq(name):
-    cn = _mat_get(name)[2]
-    eqs = []
-    for c in cn:
-        e = c.split(":")[0] if ":" in c else ""
-        if e and e not in eqs:
-            eqs.append(e)
-    return " ".join(eqs)
+    return _mat_meta(name, "coleq")
 
 
 def _colfullnames(name):
-    return " ".join(str(c) for c in _mat_get(name)[2])
+    return _mat_meta(name, "colfullnames")
 
 
 def _rowfullnames(name):
-    return " ".join(str(c) for c in _mat_get(name)[1])
+    return _mat_meta(name, "rowfullnames")
 
 
 def _mat_set_rownames(name, names_str):
@@ -2381,6 +2407,9 @@ def _confirm_matrix(name):
 def _gettoken(names, src):
     val = str(_M.get(src, ""))
     toks = val.split()
+    if len(names) == 1:
+        _M[names[0]] = toks[0] if toks else ""
+        return
     for i, nm in enumerate(names):
         if i < len(names) - 1:
             _M[nm] = toks[i] if i < len(toks) else ""

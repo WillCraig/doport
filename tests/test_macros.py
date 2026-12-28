@@ -5,6 +5,9 @@ tokens with quoted spans grouped, `strlen` is byte length, `subinstr` edits the
 source macro in place and supports `all`, `word` and `count()`.
 """
 
+from conftest import sample_df
+
+
 def test_word_count_and_word_of(run):
     src = (
         'local s "alpha beta  gamma delta"\n'
@@ -227,3 +230,72 @@ def test_compound_quoted_string_with_embedded_quotes(run):
     _, out, res = run(src)
     assert res.unverified_count == 0
     assert "L=8 n=2" in out
+
+
+def test_matrix_metadata_functions(run):
+    # [P] macro: rownames/colnames strip equation prefixes; fullnames keep
+    # them; roweq/coleq return one name per row/column with "_" for blank;
+    # quoted wraps each name in double quotes.
+    src = (
+        "mat A = J(2,2,7)\n"
+        "mat rown A = r1 eq2:r2\n"
+        "mat coln A = eq1:c1 c2\n"
+        'local nm "A"\n'
+        "local rn : rownames `nm'\n"
+        "local cn : colnames `nm'\n"
+        "local rf : rowfullnames `nm'\n"
+        "local cf : colfullnames `nm'\n"
+        "local req : roweq `nm'\n"
+        "local ceq : coleq `nm'\n"
+        "local nr : rowsof `nm'\n"
+        "local nc : colsof `nm'\n"
+        "local rq : rownames `nm', quoted\n"
+        "local cq : colnames `nm', quoted\n"
+        'display "rn=<`rn\'> cn=<`cn\'>"\n'
+        'display "rf=<`rf\'> cf=<`cf\'>"\n'
+        'display "req=<`req\'> ceq=<`ceq\'>"\n'
+        'display "nr=`nr\' nc=`nc\'"\n'
+        'display "rq=<`rq\'> cq=<`cq\'>"\n'
+    )
+    _, out, res = run(src)
+    assert res.unverified_count == 0
+    assert "rn=<r1 r2> cn=<c1 c2>" in out
+    assert "rf=<r1 eq2:r2> cf=<eq1:c1 c2>" in out
+    assert "req=<_ eq2> ceq=<eq1 _>" in out
+    assert "nr=2 nc=2" in out
+    assert 'rq=<"r1" "r2"> cq=<"c1" "c2">' in out
+
+
+def test_matrix_metadata_from_results(run):
+    src = (
+        'use "in.dta", clear\n'
+        "reg y x\n"
+        "local cf : colfullnames e(b)\n"
+        "local cn : colnames e(b)\n"
+        "local ce : coleq e(b)\n"
+        "local rf : rownames e(b)\n"
+        "local nr : rowsof e(b)\n"
+        "local nc : colsof e(b)\n"
+        "local vf : colfullnames e(V)\n"
+        "local vn : colnames e(V)\n"
+        'display "cf=<`cf\'> cn=<`cn\'> ce=<`ce\'>"\n'
+        'display "rf=<`rf\'> nr=`nr\' nc=`nc\'"\n'
+        'display "vf=<`vf\'> vn=<`vn\'>"\n'
+    )
+    _, out, res = run(src, dataframes={"in.dta": sample_df()})
+    assert res.unverified_count == 0
+    assert "cf=<y:x y:_cons> cn=<x _cons> ce=<y y>" in out
+    assert "rf=<y> nr=1 nc=2" in out
+    assert "vf=<y:x y:_cons> vn=<x _cons>" in out
+
+
+def test_matrix_metadata_bad_option_unverified(run):
+    src = "mat A = J(2,2,1)\nlocal rn : rownames A, nope\n"
+    _, _, res = run(src)
+    assert res.unverified_count >= 1
+
+
+def test_matrix_metadata_dynamic_matrix_unverified(run):
+    src = "mat A = J(2,2,1)\nlocal n = _N\nlocal rn : rowsof `n'\n"
+    _, _, res = run(src)
+    assert res.unverified_count >= 1
